@@ -1,0 +1,34 @@
+{
+  "name": "ai-deployment-agent-boilerplate",
+  "version": "0.1.0",
+  "private": true,
+  "description": "CLI boilerplate with LangGraph and Cloud.ru Foundation Models",
+  "type": "module",
+  "engines": {
+    "node": ">=22.12.0"
+  },
+  "bin": {
+    "deploy-agent": "dist/main.js"
+  },
+  "scripts": {
+    "dev": "tsx src/main.ts",
+    "build": "tsc",
+    "start": "node dist/main.js",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run"
+  },
+  "dependencies": {
+    "@langchain/core": "^1.2.19",
+    "@langchain/langgraph": "^1.5.1",
+    "commander": "^15.0.0",
+    "dotenv": "^18.0.8",
+    "openai": "^7.39.0",
+    "zod": "^4.6.7"
+  },
+  "devDependencies": {
+    "@types/node": "^22.20.5",
+    "tsx": "^4.23.15",
+    "typescript": "^7.0.2",
+    "vitest": "^5.0.5"
+  }
+}

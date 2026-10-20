@@ -1,0 +1,46 @@
+import { DeploymentPlanSchema } from "../domain/deployment-plan.js";
+import type { State, StateUpdate } from "./state.js";
+
+export interface NodeDependencies {
+  requestPlan: (input: string, issues: string[]) => Promise<unknown>;
+  onStep?: (step: "prepare" | "plan" | "validate") => void;
+}
+
+export function createNodes(deps: NodeDependencies) {
+  return {
+    prepare(state: State): StateUpdate {
+      deps.onStep?.("prepare");
+      if (!state.input.trim()) {
+        return { status: "failed", error: "Входные данные пусты." };
+      }
+      return { input: state.input.trim() };
+    },
+
+    async plan(state: State): Promise<StateUpdate> {
+      deps.onStep?.("plan");
+      try {
+        const candidate = await deps.requestPlan(state.input, state.issues);
+        return { candidate, plan: null, attempts: state.attempts + 1 };
+      } catch {
+        // Не записываем в state необработанные ошибки провайдера и заголовки.
+        return {
+          candidate: null, plan: null, attempts: state.attempts + 1,
+          status: "failed", error: "Не удалось получить ответ планировщика.",
+        };
+      }
+    },
+
+    validate(state: State): StateUpdate {
+      deps.onStep?.("validate");
+      const result = DeploymentPlanSchema.safeParse(state.candidate);
+      if (!result.success) {
+        // Передаём только пути и коды ошибок, без исходных значений.
+        return {
+          candidate: null, plan: null,
+          issues: result.error.issues.map((issue) => `${issue.path.join(".") || "plan"}: ${issue.code}`),
+        };
+      }
+      return { candidate: null, plan: result.data, issues: [], status: "completed" };
+    },
+  };
+}
