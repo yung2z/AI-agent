@@ -2,6 +2,7 @@ import { createAgentGraph } from "./agent/graph.js";
 import { loadLlmConfig } from "./config.js";
 import type { DeploymentPlan } from "./domain/deployment-plan.js";
 import { createLlmClient } from "./llm/client.js";
+import { analyzeProject, preliminaryInfrastructure, type RailpackOptions } from "./railpack.js";
 
 export async function runDemo(verbose = false) {
   // Фикстура демонстрирует передачу данных, а не реальную оценку проекта.
@@ -10,6 +11,10 @@ export async function runDemo(verbose = false) {
     summary: "Демонстрационный план. Репозиторий не анализировался.",
     strategy: "single-vm-compose",
     services: ["backend", "postgres"],
+    infrastructure: {
+      vm: { need: "recommended", reason: "Пример размещения приложения в контейнерах." },
+      objectStorage: { need: "unknown", reason: "Потребность в хранении файлов неизвестна." },
+    },
     resources: {
       cpuCores: 2, memoryGiB: 4, diskGiB: 30,
       assumptions: ["Условные числа для демонстрации; не рекомендация к покупке VM."],
@@ -34,4 +39,29 @@ export async function runDemo(verbose = false) {
 export async function runLlmCheck() {
   const config = loadLlmConfig();
   return createLlmClient(config).checkConnection();
+}
+
+export async function inspectProject(repository: string, options: RailpackOptions = {}) {
+  const analysis = await analyzeProject(repository, options);
+  return { mode: "inspect", analysis, infrastructure: preliminaryInfrastructure(analysis) };
+}
+
+export async function planProject(repository: string, options: RailpackOptions & { llm?: boolean; verbose?: boolean } = {}) {
+  const analysis = await analyzeProject(repository, options);
+  const infrastructure = preliminaryInfrastructure(analysis);
+  if (!options.llm) {
+    return { mode: "plan", dryRun: true, status: "needs_information", analysis, infrastructure, plan: null,
+      note: "Предварительные рекомендации без LLM. Для плана модели используйте --llm." };
+  }
+  const client = createLlmClient(loadLlmConfig());
+  const graph = createAgentGraph({
+    requestPlan: client.requestPlan,
+    onStep: (step) => { if (options.verbose) console.error(`[graph] ${step}`); },
+  });
+  const result = await graph.invoke({ input: JSON.stringify({ analysis, preliminaryInfrastructure: infrastructure }) }, { recursionLimit: 12 });
+  return {
+    mode: "plan", dryRun: true, status: result.status, analysis, infrastructure,
+    plan: result.plan, attempts: result.attempts, issues: result.issues, error: result.error,
+    note: "Проверена только структура предложения модели; безопасность и работоспособность не подтверждены.",
+  };
 }

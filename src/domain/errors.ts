@@ -1,0 +1,3 @@
+// Only deliberately sanitized messages may cross the graph/CLI boundary.
+export class SafeModelError extends Error {}
+export class InvalidModelJsonError extends SafeModelError {}

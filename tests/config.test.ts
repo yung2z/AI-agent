@@ -1,7 +1,43 @@
-import { afterEach, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { loadLlmConfig } from "../src/config.js";
 
+vi.mock("dotenv", () => ({ config: vi.fn() }));
+
+beforeEach(() => vi.stubEnv("LLM_PROVIDER", "cloudru"));
 afterEach(() => vi.unstubAllEnvs());
+
+it("loads GigaChat independently of Cloud.ru settings", () => {
+  vi.stubEnv("LLM_PROVIDER", "gigachat");
+  vi.stubEnv("GIGACHAT_CREDENTIALS", "test-authorization-key");
+  vi.stubEnv("GIGACHAT_BASE_URL", undefined);
+  vi.stubEnv("GIGACHAT_MODEL", undefined);
+  vi.stubEnv("GIGACHAT_SCOPE", undefined);
+  vi.stubEnv("GIGACHAT_VERIFY_SSL_CERTS", undefined);
+  vi.stubEnv("LLM_API_KEY", "");
+  expect(loadLlmConfig()).toEqual({
+    provider: "gigachat", credentials: "test-authorization-key",
+    baseURL: "https://api.giga.chat/v1", model: "GigaChat-3-Ultra",
+    scope: "GIGACHAT_API_PERS", verifySslCerts: true,
+  });
+  vi.stubEnv("GIGACHAT_VERIFY_SSL_CERTS", "false");
+  expect(loadLlmConfig()).toHaveProperty("verifySslCerts", false);
+});
+
+it("rejects invalid GigaChat configuration without exposing credentials", () => {
+  vi.stubEnv("LLM_PROVIDER", "gigachat");
+  vi.stubEnv("GIGACHAT_CREDENTIALS", "private-secret");
+  vi.stubEnv("GIGACHAT_BASE_URL", "http://example.invalid");
+  expect(() => loadLlmConfig()).toThrow("HTTPS");
+  expect(() => loadLlmConfig()).not.toThrow("private-secret");
+  vi.stubEnv("GIGACHAT_BASE_URL", "https://api.giga.chat/v1");
+  vi.stubEnv("GIGACHAT_CREDENTIALS", "");
+  expect(() => loadLlmConfig()).toThrow("GIGACHAT_CREDENTIALS");
+});
+
+it("rejects unknown providers", () => {
+  vi.stubEnv("LLM_PROVIDER", "typo");
+  expect(() => loadLlmConfig()).toThrow("LLM_PROVIDER");
+});
 
 it("rejects placeholder credentials without exposing values in the error", () => {
   vi.stubEnv("LLM_API_KEY", "");

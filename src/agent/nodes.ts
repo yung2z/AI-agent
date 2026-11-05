@@ -1,4 +1,5 @@
 import { DeploymentPlanSchema } from "../domain/deployment-plan.js";
+import { InvalidModelJsonError, SafeModelError } from "../domain/errors.js";
 import type { State, StateUpdate } from "./state.js";
 
 export interface NodeDependencies {
@@ -21,11 +22,14 @@ export function createNodes(deps: NodeDependencies) {
       try {
         const candidate = await deps.requestPlan(state.input, state.issues);
         return { candidate, plan: null, attempts: state.attempts + 1 };
-      } catch {
+      } catch (error) {
+        if (error instanceof InvalidModelJsonError) {
+          return { candidate: null, plan: null, attempts: state.attempts + 1 };
+        }
         // Не записываем в state необработанные ошибки провайдера и заголовки.
         return {
           candidate: null, plan: null, attempts: state.attempts + 1,
-          status: "failed", error: "Не удалось получить ответ планировщика.",
+          status: "failed", error: error instanceof SafeModelError ? error.message : "Не удалось получить ответ планировщика.",
         };
       }
     },

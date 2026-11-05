@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createAgentGraph, MAX_PLAN_ATTEMPTS } from "../src/agent/graph.js";
 import { runDemo } from "../src/bootstrap.js";
+import { InvalidModelJsonError, SafeModelError } from "../src/domain/errors.js";
 
 describe("LangGraph workflow", () => {
   it("runs offline with a schema-checked demo result", async () => {
@@ -42,5 +43,15 @@ describe("LangGraph workflow", () => {
     expect(requestPlan).toHaveBeenCalledTimes(1);
     expect(result.status).toBe("failed");
     expect(JSON.stringify(result)).not.toContain("secret-value");
+  });
+
+  it("retries malformed model JSON, but surfaces sanitized provider errors", async () => {
+    const valid = (await runDemo()).plan;
+    const requestPlan = vi.fn().mockRejectedValueOnce(new InvalidModelJsonError("bad JSON")).mockResolvedValueOnce(valid);
+    const result = await createAgentGraph({ requestPlan }).invoke({ input: "test" });
+    expect(result.status).toBe("completed");
+    expect(requestPlan).toHaveBeenCalledTimes(2);
+    const failure = await createAgentGraph({ requestPlan: async () => { throw new SafeModelError("Cloud.ru: HTTP 402"); } }).invoke({ input: "test" });
+    expect(failure.error).toBe("Cloud.ru: HTTP 402");
   });
 });
