@@ -1,0 +1,61 @@
+import { afterEach, expect, it, vi } from "vitest";
+const mocks = vi.hoisted(() => ({ text: vi.fn(), password: vi.fn(), select: vi.fn(), confirm: vi.fn(), advice: vi.fn() }));
+vi.mock("@clack/prompts", () => ({ ...mocks, isCancel: (value: unknown) => typeof value === "symbol" }));
+vi.mock("../src/llm/client.js", () => ({ createLlmClient: () => ({ requestDeploymentAdvice: mocks.advice }) }));
+vi.mock("../src/config.js", () => ({ loadLlmConfig: () => ({}) }));
+import { configureDeployment } from "../src/ui/deploy-dialog.js";
+import { deploymentSettings } from "../src/deploy/settings.js";
+import { planningInput } from "./fixtures/planning-input.js";
+const analysis = { ...JSON.parse(planningInput).analysis, hasStartCommand: false, isStaticFrontend: false };
+afterEach(() => vi.resetAllMocks());
+
+it("asks for missing startup and detected variables, then applies the user's resource choice", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.text.mockResolvedValueOnce("3000").mockResolvedValueOnce("/").mockResolvedValueOnce("node server.js").mockResolvedValueOnce("20").mockResolvedValueOnce("https://api.example.com");
+  mocks.password.mockResolvedValueOnce("application-secret");
+  mocks.select.mockResolvedValueOnce("backend").mockResolvedValueOnce("production").mockResolvedValueOnce("small"); mocks.confirm.mockResolvedValue(false);
+  mocks.advice.mockResolvedValue({ profile: "standard", explanation: "Требуется проверка нагрузки.", missing: [] });
+  const result = await configureDeployment({ ...analysis, environmentVariables: [
+    { name: "VITE_API_URL", phase: "build" }, { name: "APP_TOKEN", phase: "runtime" },
+  ] }, deploymentSettings(), AbortSignal.timeout(1000));
+  expect(result).toMatchObject({ port: 3000, startCommand: "node server.js", expectedRps: 20, profile: "small",
+    env: { APP_TOKEN: "application-secret" }, buildEnv: { VITE_API_URL: "https://api.example.com" } });
+  expect(mocks.advice).toHaveBeenCalledWith(expect.objectContaining({ hasStartCommand: false }), 20);
+  expect(mocks.advice).toHaveBeenLastCalledWith(expect.any(Object), 20, { purpose: "production", keepWarm: false });
+  expect(JSON.stringify(mocks.advice.mock.calls)).not.toContain("application-secret");
+  expect(mocks.text.mock.calls.find(([options]) => options.message.startsWith("HTTP-порт"))![0].validate("")).toBeUndefined();
+  expect(mocks.text.mock.calls.find(([options]) => options.message.startsWith("Путь HTTP"))![0].validate("")).toBeUndefined();
+});
+
+it("continues without LLM when disabled and skips startup questions for a static frontend", async () => {
+  mocks.text.mockResolvedValueOnce("dist").mockResolvedValueOnce("8080").mockResolvedValueOnce("/").mockResolvedValueOnce("");
+  mocks.select.mockResolvedValueOnce("frontend").mockResolvedValueOnce("small"); mocks.confirm.mockResolvedValue(false);
+  const result = await configureDeployment({ ...analysis, isStaticFrontend: true }, deploymentSettings(), AbortSignal.timeout(1000), false);
+  expect(result.startCommand).toBeUndefined(); expect(mocks.text).toHaveBeenCalledTimes(4); expect(mocks.advice).not.toHaveBeenCalled();
+});
+
+it("lets users choose public build variables for any stack and keeps tokens runtime-only", async () => {
+  mocks.text.mockResolvedValueOnce("8080").mockResolvedValueOnce("/").mockResolvedValueOnce("")
+    .mockResolvedValueOnce("PUBLIC_API_URL, API_TOKEN").mockResolvedValueOnce("https://example.com");
+  mocks.select.mockResolvedValueOnce("backend").mockResolvedValueOnce("small").mockResolvedValueOnce("build").mockResolvedValueOnce("runtime");
+  mocks.confirm.mockResolvedValue(true); mocks.password.mockResolvedValue("runtime-secret");
+  const result = await configureDeployment({ ...analysis, runtime: "python", providers: ["python"], hasStartCommand: true }, deploymentSettings(), AbortSignal.timeout(1000), false);
+  expect(result).toMatchObject({ buildEnv: { PUBLIC_API_URL: "https://example.com" }, env: { API_TOKEN: "runtime-secret" } });
+  const tokenQuestion = mocks.select.mock.calls.find(([options]) => options.message.startsWith("API_TOKEN:"))![0];
+  expect(tokenQuestion.options.map((option: { value: string }) => option.value)).toEqual(["runtime"]);
+});
+
+it("cancellation stops the workflow before asking the model or building", async () => {
+  mocks.text.mockResolvedValue(Symbol("cancel"));
+  mocks.select.mockResolvedValue("backend");
+  await expect(configureDeployment(analysis, deploymentSettings(), AbortSignal.timeout(1000))).rejects.toThrow("отменена");
+  expect(mocks.advice).not.toHaveBeenCalled();
+});
+
+it("does not swallow cancellation of a model question as an LLM outage", async () => {
+  mocks.text.mockResolvedValueOnce("8080").mockResolvedValueOnce("/").mockResolvedValueOnce("5");
+  mocks.select.mockResolvedValueOnce("backend").mockResolvedValueOnce(Symbol("cancel"));
+  mocks.advice.mockResolvedValue({ profile: "small", explanation: "Тест", missing: [], questions: [{ topic: "purpose", text: "Тест или рабочее приложение?" }] });
+  await expect(configureDeployment({ ...analysis, hasStartCommand: true }, deploymentSettings(), AbortSignal.timeout(1000))).rejects.toThrow("отменена");
+  expect(mocks.advice).toHaveBeenCalledTimes(1); expect(mocks.confirm).not.toHaveBeenCalled();
+});

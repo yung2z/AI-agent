@@ -1,5 +1,6 @@
 import { config } from "dotenv";
 import { z } from "zod";
+import { assertSecureTransportEnvironment } from "../security/boundaries.js";
 
 const CloudruConfigSchema = z.object({
   keyId: z.string().trim().min(1),
@@ -12,6 +13,7 @@ export type CloudruConfig = z.infer<typeof CloudruConfigSchema>;
 
 export function loadCloudruConfig(): CloudruConfig {
   config({ quiet: true });
+  assertSecureTransportEnvironment();
   const result = CloudruConfigSchema.safeParse({
     keyId: process.env.CLOUDRU_KEY_ID,
     keySecret: process.env.CLOUDRU_KEY_SECRET,

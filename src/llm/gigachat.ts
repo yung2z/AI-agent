@@ -1,8 +1,11 @@
 import { randomUUID } from "node:crypto";
 import { request } from "node:https";
 import { z } from "zod";
+import { readFileSync } from "node:fs";
+import { rootCertificates } from "node:tls";
 import type { GigaChatConfig } from "../config.js";
 import { SafeModelError } from "../domain/errors.js";
+import { MAX_API_RESPONSE_BYTES } from "../security/boundaries.js";
 
 const TokenSchema = z.object({ access_token: z.string().min(1), expires_at: z.number().positive() });
 const CompletionSchema = z.object({
@@ -18,13 +21,20 @@ class HttpError extends Error {
 
 // TLS-настройка применяется только к запросам этого клиента, без изменения окружения Node.
 export function createGigaChatRequester(config: GigaChatConfig) {
+  if (!config.verifySslCerts) throw new SafeModelError("GigaChat: отключение проверки TLS-сертификатов запрещено.");
+  let ca: string[] | undefined;
+  if (config.caBundleFile) {
+    try { ca = [...rootCertificates, readFileSync(config.caBundleFile, "utf8")]; }
+    catch { throw new SafeModelError("GigaChat: не удалось прочитать GIGACHAT_CA_BUNDLE_FILE."); }
+  }
   let token: z.infer<typeof TokenSchema> | undefined;
   let pendingToken: Promise<z.infer<typeof TokenSchema>> | undefined;
 
   function post(url: string, headers: Record<string, string>, body: string): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const req = request(url, {
-        method: "POST", rejectUnauthorized: config.verifySslCerts,
+        method: "POST", rejectUnauthorized: true,
+        ...(ca ? { ca } : {}),
         signal: AbortSignal.timeout(30_000),
         headers: { Accept: "application/json", ...headers },
       }, (res) => {
@@ -37,7 +47,7 @@ export function createGigaChatRequester(config: GigaChatConfig) {
         let size = 0;
         res.on("data", (chunk: Buffer) => {
           size += chunk.length;
-          if (size > 2_000_000) {
+          if (size > MAX_API_RESPONSE_BYTES) {
             res.destroy(new Error("Response too large"));
             return;
           }

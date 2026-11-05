@@ -48,6 +48,10 @@ export async function inspectProject(repository: string, options: RailpackOption
 
 export async function planProject(repository: string, options: RailpackOptions & { llm?: boolean; verbose?: boolean } = {}) {
   const analysis = await analyzeProject(repository, options);
+  return planAnalysis(analysis, options);
+}
+
+export async function planAnalysis(analysis: Awaited<ReturnType<typeof analyzeProject>>, options: { llm?: boolean; verbose?: boolean } = {}) {
   const infrastructure = preliminaryInfrastructure(analysis);
   if (!options.llm) {
     return { mode: "plan", dryRun: true, status: "needs_information", analysis, infrastructure, plan: null,

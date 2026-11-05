@@ -1,0 +1,109 @@
+import { z } from "zod";
+import type { CloudruConfig } from "./config.js";
+import { readLimitedBody } from "../security/boundaries.js";
+import { setTimeout as delay } from "node:timers/promises";
+import { deploymentSettings, RESOURCE_PROFILES, type DeploymentSettings } from "../deploy/settings.js";
+
+export const SERVICE_RESOURCES = Object.freeze({ cpu: "0.2", memory: "512Mi", minInstances: 0, maxInstances: 1 });
+export function containerPayload(config: CloudruConfig, name: string, image: string, jobId: string, input?: DeploymentSettings) {
+  const settings = deploymentSettings(input);
+  const resources = RESOURCE_PROFILES[settings.profile];
+  if (!/^agent-[a-f0-9-]{36}$/.test(name) || name !== `agent-${jobId}`
+    || !image.startsWith(`${config.registry}/agent-${jobId}@sha256:`) || !/sha256:[a-f0-9]{64}$/.test(image)) throw new Error("Недопустимый объект публикации.");
+  return {
+    name, projectId: config.projectId, description: `deploy-agent-job:${jobId}`,
+    configuration: { ingress: { publiclyAccessible: true }, autoDeployments: { enabled: false }, privileged: false },
+    template: { timeout: "60s", idleTimeout: "300s", protocol: "http_1",
+      scaling: { minInstanceCount: settings.keepWarm ? 1 : resources.minInstances, maxInstanceCount: resources.maxInstances },
+      containers: [{ name: "main-app", image, containerPort: settings.port,
+        resources: { cpu: resources.cpu, memory: resources.memory },
+        env: [{ name: "NODE_ENV", value: "production" },
+          ...Object.entries(settings.env).map(([name, value]) => ({ name, value }))] }],
+    },
+  };
+}
+
+const AppSchema = z.object({ id: z.uuid(), name: z.string(), description: z.string(), status: z.string().optional(),
+  configuration: z.object({ ingress: z.object({ publicUri: z.string().nullish() }) }),
+});
+export interface CloudPublisher {
+  create(name: string, image: string, jobId: string, signal: AbortSignal, settings?: DeploymentSettings): Promise<void>;
+  publicUrl(name: string, jobId: string, signal: AbortSignal): Promise<string | undefined>;
+  removeOwned(name: string, jobId: string): Promise<void>;
+}
+export class CloudruPublisher implements CloudPublisher {
+  private token = "";
+  private expiry = 0;
+  constructor(private readonly config: CloudruConfig) {}
+
+  private async json(url: string, options: RequestInit, signal: AbortSignal, allow404 = false): Promise<unknown> {
+    try {
+      const response = await fetch(url, { ...options, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error" });
+      if (allow404 && response.status === 404) { await response.body?.cancel(); return null; }
+      if (allow404 && response.status === 499) {
+        const expectedName = decodeURIComponent(new URL(url).pathname.split("/").at(-1) ?? "");
+        const notFound = z.object({ details: z.array(z.object({ reason: z.string(), metadata: z.object({ name: z.string() }) }).passthrough()) })
+          .safeParse(JSON.parse(await readLimitedBody(response)));
+        if (notFound.success && notFound.data.details.some((detail) => detail.reason === "serverless.serverless_handler.serverless.not_found_by_name" && detail.metadata.name === expectedName)) return null;
+        throw new Error("Cloud.ru: HTTP 499. Операция отменена или сервис недоступен.");
+      }
+      if (!response.ok) { await response.body?.cancel(); throw new Error(`Cloud.ru: HTTP ${response.status}. Проверьте права, квоты и доступную конфигурацию.`); }
+      if (response.status === 204) return null;
+      return JSON.parse(await readLimitedBody(response)) as unknown;
+    } catch (error) {
+      if (error instanceof Error && error.message.startsWith("Cloud.ru: HTTP")) throw error;
+      throw new Error("Cloud.ru: ошибка соединения, отмена или недопустимый ответ API.");
+    }
+  }
+  private async api(method: string, path: string, signal: AbortSignal, body?: unknown, allow404 = false): Promise<unknown> {
+    if (!this.token || Date.now() >= this.expiry) {
+      const response = await this.json("https://iam.api.cloud.ru/api/v1/auth/token", {
+        method: "POST", headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ keyId: this.config.keyId, secret: this.config.keySecret }),
+      }, signal);
+      const auth = z.object({ access_token: z.string().min(1).max(32768) }).safeParse(response);
+      if (!auth.success) throw new Error("Cloud.ru: недопустимый ответ IAM.");
+      this.token = auth.data.access_token; this.expiry = Date.now() + 50 * 60_000;
+    }
+    const url = new URL(path, "https://containers.api.cloud.ru");
+    url.searchParams.set("projectId", this.config.projectId);
+    return this.json(url.toString(), { method, headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+      ...(body ? { body: JSON.stringify(body) } : {}),
+    }, signal, allow404);
+  }
+  async create(name: string, image: string, jobId: string, signal: AbortSignal, settings?: DeploymentSettings): Promise<void> {
+    const existing = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
+    if (existing) throw new Error("Сервис с таким именем уже существует; обновление запрещено.");
+    await this.api("POST", "/v2/containers/", signal, containerPayload(this.config, name, image, jobId, settings));
+  }
+  async publicUrl(name: string, jobId: string, signal: AbortSignal): Promise<string | undefined> {
+    const response = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
+    if (!response) return undefined;
+    const result = AppSchema.safeParse(response);
+    if (!result.success || result.data.name !== name || result.data.description !== `deploy-agent-job:${jobId}`) throw new Error("Cloud.ru: сервис не принадлежит этому заданию или формат API изменился.");
+    if (["error", "failed", "deleted"].includes(result.data.status?.toLowerCase() ?? "")) throw new Error("Cloud.ru: сервис завершился с ошибкой или был удалён.");
+    const uri = result.data.configuration.ingress.publicUri;
+    if (!uri) return undefined;
+    if (/^[a-z0-9-]+\.containerapps\.ru$/.test(uri)) return `https://${uri}`;
+    if (!uri.startsWith("https://")) throw new Error("Cloud.ru: недопустимый публичный адрес сервиса.");
+    return uri;
+  }
+  async removeOwned(name: string, jobId: string): Promise<void> {
+    const signal = AbortSignal.timeout(90_000);
+    const response = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
+    if (!response) return;
+    const result = AppSchema.safeParse(response);
+    if (!result.success || result.data.name !== name || result.data.description !== `deploy-agent-job:${jobId}`) throw new Error("Отказ удаления: сервис не принадлежит заданию.");
+    if (result.data.status?.toLowerCase() === "deleted") return;
+    await this.api("DELETE", `/v2/containers/${encodeURIComponent(name)}`, signal, undefined, true);
+    while (!signal.aborted) {
+      const current = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
+      if (!current) return;
+      const state = AppSchema.safeParse(current);
+      if (!state.success || state.data.name !== name || state.data.id !== result.data.id || state.data.description !== `deploy-agent-job:${jobId}`) throw new Error("Владелец сервиса изменился во время очистки.");
+      if (state.data.status?.toLowerCase() === "deleted") return;
+      await delay(2000, undefined, { signal }).catch((error) => { if (!signal.aborted) throw error; });
+    }
+    throw new Error("Cloud.ru: удаление сервиса не подтверждено; требуется повторная очистка.");
+  }
+}

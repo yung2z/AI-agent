@@ -1,5 +1,6 @@
 import { z } from "zod";
 import type { CloudruConfig } from "./config.js";
+import { readLimitedBody } from "../security/boundaries.js";
 
 const TokenSchema = z.object({ access_token: z.string().min(1) });
 const RegistriesSchema = z.object({
@@ -32,7 +33,7 @@ export async function checkCloudruAccess(config: CloudruConfig) {
       };
       throw new Error(`Cloud.ru ${service}: HTTP ${response.status}. ${hints[response.status] ?? "Ошибка API; повторите позже."}`);
     }
-    try { return await response.json(); }
+    try { return JSON.parse(await readLimitedBody(response)) as unknown; }
     catch { throw new Error(`Cloud.ru ${service}: не удалось прочитать JSON-ответ API.`); }
   }
 

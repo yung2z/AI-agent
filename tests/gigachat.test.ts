@@ -4,12 +4,13 @@ import { request } from "node:https";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createLlmClient } from "../src/llm/client.js";
 import type { GigaChatConfig } from "../src/config.js";
+import { planningInput } from "./fixtures/planning-input.js";
 
 vi.mock("node:https", () => ({ request: vi.fn() }));
 const requestMock = vi.mocked(request);
 const config: GigaChatConfig = {
   provider: "gigachat", credentials: "private-key", baseURL: "https://api.giga.chat/v1/",
-  model: "GigaChat-3-Ultra", scope: "GIGACHAT_API_PERS", verifySslCerts: false,
+  model: "GigaChat-3-Ultra", scope: "GIGACHAT_API_PERS", verifySslCerts: true,
 };
 const calls: { url: string; options: any; body: string }[] = [];
 let replies: { status?: number; body: unknown }[];
@@ -40,7 +41,7 @@ it("exchanges credentials, sends the configured model and reuses the access toke
   replies = [{ body: accessToken() }, { body: completion() }, { body: completion('{"ok":true}') }];
   const client = createLlmClient(config);
   await expect(client.checkConnection()).resolves.toEqual({ ok: true });
-  await expect(client.requestPlan("test")).resolves.toEqual({ ok: true });
+  await expect(client.requestPlan(planningInput)).resolves.toEqual({ ok: true });
   expect(calls).toHaveLength(3);
   expect(calls[0]!.url).toBe("https://ngw.devices.sberbank.ru:9443/api/v2/oauth");
   expect(calls[0]!.body).toBe("scope=GIGACHAT_API_PERS");
@@ -49,7 +50,7 @@ it("exchanges credentials, sends the configured model and reuses the access toke
   expect(calls[1]!.url).toBe("https://api.giga.chat/v1/chat/completions");
   expect(calls[1]!.options.headers.Authorization).toBe("Bearer private-token");
   expect(JSON.parse(calls[1]!.body)).toMatchObject({ model: "GigaChat-3-Ultra", stream: false });
-  expect(calls.every((call) => call.options.rejectUnauthorized === false)).toBe(true);
+  expect(calls.every((call) => call.options.rejectUnauthorized === true)).toBe(true);
 });
 
 it("refreshes an expired token before the next request", async () => {
@@ -89,5 +90,10 @@ it.each(["length", "blacklist", "function_call"])("rejects incomplete responses:
 
 it("reports invalid plan JSON using the selected provider", async () => {
   replies = [{ body: accessToken() }, { body: completion("invalid") }];
-  await expect(createLlmClient(config).requestPlan("test")).rejects.toThrow("GigaChat: модель ответила, но вернула некорректный JSON.");
+  await expect(createLlmClient(config).requestPlan(planningInput)).rejects.toThrow("GigaChat: модель ответила, но вернула некорректный JSON.");
+});
+
+it("refuses to disable TLS verification", () => {
+  expect(() => createLlmClient({ ...config, verifySslCerts: false })).toThrow("TLS");
+  expect(calls).toHaveLength(0);
 });

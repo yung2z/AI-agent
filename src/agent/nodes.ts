@@ -1,6 +1,7 @@
 import { DeploymentPlanSchema } from "../domain/deployment-plan.js";
 import { InvalidModelJsonError, SafeModelError } from "../domain/errors.js";
 import type { State, StateUpdate } from "./state.js";
+import { assertSafeModelOutput, hasUnsafeControls, MAX_MODEL_INPUT_BYTES } from "../security/boundaries.js";
 
 export interface NodeDependencies {
   requestPlan: (input: string, issues: string[]) => Promise<unknown>;
@@ -14,6 +15,9 @@ export function createNodes(deps: NodeDependencies) {
       if (!state.input.trim()) {
         return { status: "failed", error: "Входные данные пусты." };
       }
+      if (Buffer.byteLength(state.input) > MAX_MODEL_INPUT_BYTES || hasUnsafeControls(state.input)) {
+        return { status: "failed", error: "Входные данные превышают лимит или содержат управляющие символы." };
+      }
       return { input: state.input.trim() };
     },
 
@@ -21,6 +25,7 @@ export function createNodes(deps: NodeDependencies) {
       deps.onStep?.("plan");
       try {
         const candidate = await deps.requestPlan(state.input, state.issues);
+        assertSafeModelOutput(candidate);
         return { candidate, plan: null, attempts: state.attempts + 1 };
       } catch (error) {
         if (error instanceof InvalidModelJsonError) {

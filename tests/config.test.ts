@@ -14,13 +14,13 @@ it("loads GigaChat independently of Cloud.ru settings", () => {
   vi.stubEnv("GIGACHAT_SCOPE", undefined);
   vi.stubEnv("GIGACHAT_VERIFY_SSL_CERTS", undefined);
   vi.stubEnv("LLM_API_KEY", "");
-  expect(loadLlmConfig()).toEqual({
+  expect(loadLlmConfig()).toMatchObject({
     provider: "gigachat", credentials: "test-authorization-key",
     baseURL: "https://api.giga.chat/v1", model: "GigaChat-3-Ultra",
     scope: "GIGACHAT_API_PERS", verifySslCerts: true,
   });
   vi.stubEnv("GIGACHAT_VERIFY_SSL_CERTS", "false");
-  expect(loadLlmConfig()).toHaveProperty("verifySslCerts", false);
+  expect(() => loadLlmConfig()).toThrow("TLS");
 });
 
 it("rejects invalid GigaChat configuration without exposing credentials", () => {
@@ -37,6 +37,19 @@ it("rejects invalid GigaChat configuration without exposing credentials", () => 
 it("rejects unknown providers", () => {
   vi.stubEnv("LLM_PROVIDER", "typo");
   expect(() => loadLlmConfig()).toThrow("LLM_PROVIDER");
+});
+
+it.each(["https://127.0.0.1/v1", "https://evil.invalid/v1", "https://foundation-models.api.cloud.ru.evil.invalid/v1"])("rejects unapproved model endpoint %s", (url) => {
+  vi.stubEnv("LLM_API_KEY", "private-secret");
+  vi.stubEnv("LLM_MODEL", "test");
+  vi.stubEnv("LLM_BASE_URL", url);
+  expect(() => loadLlmConfig()).toThrow("HTTPS");
+  expect(() => loadLlmConfig()).not.toThrow("private-secret");
+});
+
+it("rejects global TLS bypass", () => {
+  vi.stubEnv("NODE_TLS_REJECT_UNAUTHORIZED", "0");
+  expect(() => loadLlmConfig()).toThrow("TLS");
 });
 
 it("rejects placeholder credentials without exposing values in the error", () => {
