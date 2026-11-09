@@ -1,0 +1,36 @@
+import { afterEach, expect, it, vi } from "vitest";
+const request = vi.hoisted(() => vi.fn());
+vi.mock("../src/llm/gigachat.js", () => ({ createGigaChatRequester: () => request }));
+import { createLlmClient } from "../src/llm/client.js";
+
+const config = { provider: "gigachat" as const, baseURL: "https://api.giga.chat/v1", credentials: "test-credential",
+  model: "test-model", scope: "GIGACHAT_API_PERS" as const, verifySslCerts: true };
+const evidence = { stage: "analysis" as const, attempt: 1, facts: { configuration: "compose" }, logExcerpt: "Dockerfile missing" };
+const diagnosis = { category: "configuration", explanation: "Restore the missing Dockerfile", hypotheses: ["Missing file"],
+  nextAction: "source-fix", environmentNames: [], suggestedChecks: ["source-files"] };
+afterEach(() => request.mockReset());
+
+it("asks once to repair invalid diagnosis JSON and retains configuration-only authority", async () => {
+  request.mockResolvedValueOnce(JSON.stringify({ ...diagnosis, nextAction: "ask-runtime-env", environmentNames: ["INVENTED_SECRET"] }))
+    .mockResolvedValueOnce(JSON.stringify(diagnosis));
+  expect(await createLlmClient(config).diagnoseDeployment(evidence)).toEqual(diagnosis);
+  expect(request).toHaveBeenCalledTimes(2);
+  expect(request.mock.calls[1]?.[0]).toContain("Предыдущий ответ не соответствует");
+});
+
+it("stops after two invalid answers and does not retry transport failures", async () => {
+  request.mockResolvedValue(JSON.stringify({ ...diagnosis, nextAction: "disable-security" }));
+  await expect(createLlmClient(config).diagnoseDeployment(evidence)).rejects.toThrow();
+  expect(request).toHaveBeenCalledTimes(2);
+  request.mockReset(); request.mockRejectedValue(new Error("transport unavailable"));
+  await expect(createLlmClient(config).diagnoseDeployment(evidence)).rejects.toThrow("transport unavailable");
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
+it("passes trusted process outcome to the model alongside normalized project facts", async () => {
+  const { planningInput } = await import("./fixtures/planning-input.js");
+  request.mockResolvedValue(JSON.stringify(diagnosis));
+  await createLlmClient(config).diagnoseDeployment({ stage: "build", attempt: 1, facts: JSON.parse(planningInput),
+    logExcerpt: "Compiler still working", process: { timedOut: true, exitCode: null } });
+  expect(JSON.parse(request.mock.calls[0]?.[1]).process).toEqual({ timedOut: true, exitCode: null });
+});

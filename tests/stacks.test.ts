@@ -2,7 +2,7 @@ import { afterEach, expect, it } from "vitest";
 import { mkdtemp, mkdir, writeFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import path from "node:path";
-import { inspectStack } from "../src/deploy/stacks.js";
+import { inspectStack } from "../src/deploy/project-hints.js";
 import { prepareSource } from "../src/deploy/source.js";
 import { finalizeRailpackPlan } from "../src/sandbox/railpack-runner.js";
 import { deploymentSettings } from "../src/deploy/settings.js";
@@ -31,16 +31,46 @@ it("snapshots Python without npm files and discovers runtime variables, excludin
   await expect(stat(path.join(prepared.directory, "__pycache__"))).rejects.toThrow();
 });
 
-it("selects Go and pytest tests after provider detection and rejects unverified providers", async () => {
+it("selects optional test hints without rejecting other Railpack providers", async () => {
   const root = await fixture({ "go.mod": "module example.com/app\ngo 1.26", "main_test.go": "package main", "pyproject.toml": '[project]\ndependencies = ["fastapi", "pytest", "sqlalchemy"]', "test_app.py": "" });
   expect(await inspectStack(root, { providers: ["golang"], packageManager: "gomod" })).toMatchObject({ stack: "go", testCommand: "go test ./..." });
   expect(await inspectStack(root, { providers: ["python"], packageManager: "uv" })).toMatchObject({ stack: "python", testCommand: "python -m pytest", databaseHints: ["sqlalchemy"] });
-  await expect(inspectStack(root, { providers: ["ruby"], packageManager: null })).rejects.toThrow("адаптера");
+  expect(await inspectStack(root, { providers: ["ruby"], packageManager: null })).toMatchObject({ stack: "ruby", detectedFrameworks: [] });
 });
 
 it("admits a Railpack-selected non-npm manager without imposing an npm lockfile", async () => {
   const root = await fixture({ "package.json": JSON.stringify({ packageManager: "pnpm@10.0.0", scripts: { test: "vitest" } }) });
   expect(await inspectStack(root, { providers: ["node"], packageManager: "pnpm" })).toMatchObject({ stack: "node", testCommand: "pnpm test" });
+});
+
+it("detects build-on-start before building and offers only an existing plain server file", async () => {
+  const root = await fixture({ "package.json": JSON.stringify({ scripts: { start: "npm run build && node src/server/index.js" } }), "src/server/index.js": "// server" });
+  expect(await inspectStack(root, { providers: ["node"], packageManager: "npm" })).toMatchObject({ runtimeCommandCandidate: "node src/server/index.js" });
+  await rm(path.join(root, "src", "server", "index.js"));
+  expect((await inspectStack(root, { providers: ["node"], packageManager: "npm" })).runtimeCommandCandidate).toBeUndefined();
+});
+
+it("leaves workspace and dependency resolution to Railpack, including projects without lockfiles", async () => {
+  const root = await fixture({ "package.json": JSON.stringify({ workspaces: ["apps/*"], dependencies: { library: "https://example.com/library.tgz" } }) });
+  const prepared = await prepareSource(root, await fixture({}), AbortSignal.timeout(1000));
+  expect(await inspectStack(prepared.directory, { providers: ["node"], packageManager: "npm" })).toMatchObject({ stack: "node" });
+});
+
+it("selects a nested app without requiring root manifests and tolerates unrelated Dockerfiles", async () => {
+  const root = await fixture({ "Dockerfile": "FROM scratch", "apps/site/index.html": "hello", "apps/api/main.py": "import os\nos.getenv('API_ONLY')" });
+  const job = await fixture({});
+  const prepared = await prepareSource(root, job, AbortSignal.timeout(1000), undefined, "apps/site");
+  expect(prepared.directory).toBe(path.join(job, "source", "apps", "site"));
+  expect(prepared.environmentVariables).toEqual([]);
+  expect(await inspectStack(prepared.directory, { providers: ["staticfile"], packageManager: null })).toMatchObject({ stack: "staticfile" });
+  await expect(prepareSource(root, await fixture({}), AbortSignal.timeout(1000), undefined, "../outside")).rejects.toThrow("каталог");
+});
+
+it("binds the snapshot hash to file boundaries, not ambiguous NUL-delimited concatenations", async () => {
+  const a = await fixture({ a: "x\u0000b\u0000y" }), b = await fixture({ a: "x", b: "y" });
+  const first = await prepareSource(a, await fixture({}), AbortSignal.timeout(1000));
+  const second = await prepareSource(b, await fixture({}), AbortSignal.timeout(1000));
+  expect(first.hash).not.toBe(second.hash);
 });
 
 it("makes Python deployment depend on its test step and preserves virtualenv paths", () => {

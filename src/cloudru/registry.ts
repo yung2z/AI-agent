@@ -1,3 +1,6 @@
+import { mkdir, rm, writeFile } from "node:fs/promises";
+import path from "node:path";
+import { runProcess } from "../sandbox/process.js";
 import { z } from "zod";
 import type { CloudruConfig } from "./config.js";
 import { readLimitedBody } from "../security/boundaries.js";
@@ -48,4 +51,24 @@ export async function removeRegistryArtifact(config: CloudruConfig, jobId: strin
     await delay(1000, undefined, { signal });
   }
   throw new Error("Artifact Registry: удаление ещё не подтверждено; повторите очистку.");
+}
+
+export async function publishDockerImage(image: string, target: string, config: CloudruConfig, directory: string, signal: AbortSignal): Promise<string> {
+  const dockerConfig = path.join(directory, "docker-auth");
+  await mkdir(dockerConfig, { mode: 0o700 });
+  await writeFile(path.join(dockerConfig, "config.json"), "{}", { mode: 0o600 });
+  const command = (args: string[], stdin?: string) => runProcess("docker", ["--config", dockerConfig, ...args], {
+    signal, timeoutMs: 5 * 60_000, label: "Публикация образа", ...(stdin ? { stdin } : {}),
+  });
+  try {
+    await command(["login", config.registry, "--username", config.keyId, "--password-stdin"], `${config.keySecret}\n`);
+    await command(["tag", image, target]);
+    await command(["push", target]);
+    const digests: unknown = JSON.parse(await command(["image", "inspect", "--format", "{{json .RepoDigests}}", target]));
+    const repository = target.slice(0, target.lastIndexOf(":"));
+    const digest = Array.isArray(digests) && digests.find((entry: unknown) => typeof entry === "string"
+      && entry.startsWith(`${repository}@sha256:`) && /@sha256:[a-f0-9]{64}$/.test(entry));
+    if (typeof digest !== "string") throw new Error("Не удалось подтвердить digest опубликованного образа.");
+    return digest;
+  } finally { await rm(dockerConfig, { recursive: true, force: true }); }
 }

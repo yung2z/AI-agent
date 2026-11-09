@@ -1,7 +1,7 @@
 # Security boundaries
 
 The agent includes a CLI analyzer, advisory planner and a local Docker deployment
-pipeline for selected React/Vite and Node.js HTTP projects. There is no deployment, shell,
+pipeline for HTTP projects built by Railpack. There is no deployment, shell,
 file-write, MCP, or Cloud.ru tool available to the LLM. The operator's `deploy`
 command builds an immutable snapshot, asks for approval, then runs a fixed
 publication workflow. `cloudru-check` remains read-only.
@@ -10,7 +10,7 @@ publication workflow. `cloudru-check` remains read-only.
 
 - The planner accepts a bounded schema of project facts: enum-valued technologies,
   booleans and numeric runtime versions. Unknown fields, README prose, scripts,
-  tool logs and preliminary explanations are not forwarded. Invalid known values
+  raw tool logs and preliminary explanations are not forwarded to the planner. Invalid known values
   fail before an API request. Retry feedback contains allowlisted error codes.
 - The system message treats project facts as untrusted. This instruction is a
   secondary defense; the schema and absence of executable tools are the boundary.
@@ -41,6 +41,8 @@ publication workflow. `cloudru-check` remains read-only.
   host mounts, host Docker socket, published API ports or shared job cache.
   Rootless BuildKit requires unconfined seccomp/AppArmor/systempaths and retains
   its process sandbox. These exceptions do not apply to analyzer/runtime probes.
+  Rootless fuse-overlayfs uses `/dev/fuse` in the builder only. Its executable tmpfs
+  is bounded by the builder's storage and memory limits. The analyzer has no device.
   Full Railpack builds have network access and execute npm install hooks/native
   code. The former offline LocalDockerRunner remains only as a legacy adapter/test;
   its stronger offline claims do not describe the new deployment builder.
@@ -51,10 +53,36 @@ publication workflow. `cloudru-check` remains read-only.
   trusted probe joins its network namespace, so static images need no Node binary.
 - Runtime settings have a strict schema and fixed resource profiles. Agent keys,
   loader variables and Docker/BuildKit/mise settings are forbidden as app env.
-  Runtime values never enter model prompts, job.json or approval reviews; only
+  Runtime values are not directly included in model prompts, job.json or approval reviews; only
   names are shown. A temporary runtime.env is removed during cleanup. VITE_ and
   REACT_APP_ values are public compile-time configuration and must not hold secrets.
   Build logs are bounded, untrusted local artifacts, never model instructions.
+- Diagnostics are a separate advisory request with an 8 KB redacted log excerpt.
+  Agent/runtime secret values, URL passwords, authorization values and terminal
+  controls are filtered. This is not a guarantee against arbitrary committed or
+  obfuscated secrets. Diagnostic output has a strict action schema and no commands,
+  patches, tariff, project, budget or test-disable capability. A user must choose
+  repairs. Execution stops before waiting for diagnosis. Rebuilds use the immutable
+  snapshot, retain tests, and share the job deadline and owner retry limit.
+  If application runtime env is configured, runtime logs and runtime-derived
+  measurements are withheld from the external model entirely (to avoid relying
+  on detecting arbitrary transformed secrets). Startup facts remain local.
+  Model calls share an AsyncLocalStorage request/money budget and the abort signal.
+  Before a paid call, a conservative byte-to-token input bound plus the 2000-token
+  output cap is reserved at an owner-verified rate (24-hour freshness). Unknown
+  paid pricing denies the call. Ultra/PERS zero cash pricing requires checking the
+  provider's current Freemium-only documentation; no paid-model fallback or token
+  purchase is implemented. This does not promise remaining free entitlement.
+- Price catalogs come from fixed official HTTPS sources. Parsing checks exact SKU
+  names, units, effective dates and price/VAT consistency. Missing/stale prices
+  fail closed. Integer arithmetic calculates scenarios; unpriced components and
+  unverified free-tier balances are explicit, never assumed zero. The monthly
+  owner limit covers per-deployment CPU/RAM/storage estimates, not the entire
+  account bill, network traffic or unknown LLM/external-service costs.
+- Owner deployment policy is read outside repository/model inputs. Project,
+  registry, profiles and infrastructure budget are checked before publication.
+  Approval receives a copy of the quote; tariffs and policy are checked again.
+  Approval hashes bind source snapshot, job, settings, tariff schedule and policy.
 - Infrastructure operations are confined to a configured project/registry and
   unique task names. Publishing requires approval or explicit `--yes`. Cloud health
   checks reject internal IPs and pin the resolved address while checking TLS.

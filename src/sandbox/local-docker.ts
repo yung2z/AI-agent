@@ -6,7 +6,9 @@ import { runProcess, type ProcessOptions } from "./process.js";
 import { extractArchive, packSource } from "./archive.js";
 import { SANDBOX_LIMITS, type SandboxJob, type SandboxResult, type SandboxRunner, type SandboxStage } from "./types.js";
 import { summarizeRailpack, type ProjectAnalysis } from "../railpack.js";
-import { inspectStack, detectedStack } from "../deploy/stacks.js";
+import { inspectStack, detectedStack } from "../deploy/project-hints.js";
+import { trackProgress, type ProgressHandler } from "./progress.js";
+import { requireLinuxDocker } from "./docker-availability.js";
 
 export const WORKER_IMAGE = "deploy-agent-worker:node22-railpack043-v1";
 export const RUNTIME_IMAGE = "node:22.23.4-bookworm-slim";
@@ -27,6 +29,7 @@ export function workerCreateArgs(job: SandboxJob): string[] {
 }
 
 export class LocalDockerRunner implements SandboxRunner {
+  constructor(protected readonly progress?: ProgressHandler) {}
   private job: SandboxJob | undefined;
   private container = "";
   private signal: AbortSignal | undefined;
@@ -39,15 +42,14 @@ export class LocalDockerRunner implements SandboxRunner {
   async create(job: SandboxJob, signal: AbortSignal): Promise<void> {
     if (!z.uuid().safeParse(job.id).success) throw new Error("Недопустимый UUID задания.");
     this.job = job; this.signal = signal; this.container = `agent-job-${job.id}`;
-    const info = await this.docker(["info", "--format", "{{.OSType}}"]);
-    if (info !== "linux") throw new Error("Нужен запущенный Docker Desktop с Linux-контейнерами.");
+    await requireLinuxDocker(signal);
     const workerContext = fileURLToPath(new URL("../../docker/worker", import.meta.url));
-    await this.docker(["build", "--platform", "linux/amd64", "--tag", WORKER_IMAGE, workerContext], { timeoutMs: 8 * 60_000 });
+    await trackProgress("Проверяем служебный образ анализатора", () => this.docker(["build", "--platform", "linux/amd64", "--tag", WORKER_IMAGE, workerContext], { timeoutMs: 8 * 60_000 }), this.progress);
     await this.docker(workerCreateArgs(job));
     await this.docker(["start", this.container]);
     await this.docker(["exec", this.container, "node", "-e", "require('fs').mkdirSync('/work/app',{recursive:true})"]);
     const archive = path.join(job.directory, "snapshot.tar");
-    await packSource(job.source, archive);
+    await packSource(job.source, archive, new Set(job.executablePaths ?? []));
     await this.docker(["exec", "-i", this.container, "tar", "--no-same-owner", "-xf", "-", "-C", "/work/app"], { stdinFile: archive });
   }
   async execute(stage: SandboxStage, signal: AbortSignal): Promise<void> {
@@ -59,7 +61,12 @@ export class LocalDockerRunner implements SandboxRunner {
       this.networkDisabled = true;
     }
     if (this.networkDisabled && stage !== "build-test") throw new Error("Сетевая стадия после выполнения кода запрещена.");
-    await this.docker(["exec", this.container, "node", "/opt/worker/stage.mjs", stage], { signal, timeoutMs: 10 * 60_000 });
+    try { await this.docker(["exec", this.container, "node", "/opt/worker/stage.mjs", stage], { signal, timeoutMs: 10 * 60_000 }); }
+    catch (error) {
+      if (stage === "analyze") await this.docker(["exec", this.container, "cat", "/work/analysis-error.log"], { signal,
+        stdoutFile: path.join(this.job.directory, "analyze.log") }).catch(() => {});
+      throw error;
+    }
   }
   async collect(signal: AbortSignal): Promise<SandboxResult> {
     if (!this.job || !this.networkDisabled) throw new Error("Сборка ещё не завершена.");
@@ -86,10 +93,17 @@ export class LocalDockerRunner implements SandboxRunner {
     if (!this.job) throw new Error("Задание не создано.");
     const raw = await this.docker(["exec", this.container, "cat", "/work/analysis.json"], { signal });
     // Dependency detection uses the original, immutable snapshot, not the build's modified manifest.
-    const summary = summarizeRailpack(JSON.parse(raw));
+    let summary;
+    try { summary = summarizeRailpack(JSON.parse(raw)); }
+    catch (error) {
+      const diagnostics = z.object({ logs: z.array(z.object({ Msg: z.string().max(2048) })).max(100) }).safeParse(JSON.parse(raw));
+      if (diagnostics.success) await writeFile(path.join(this.job.directory, "analyze.log"), diagnostics.data.logs.map((entry) => entry.Msg).join("\n"), { mode: 0o600 });
+      throw error;
+    }
     if (!detectedStack(summary)) return { ...summary, detectedFrameworks: [], databaseHints: [], availableScripts: [] };
     const metadata = await inspectStack(this.job.source, summary);
-    return { ...summary, detectedFrameworks: metadata.detectedFrameworks, databaseHints: metadata.databaseHints, availableScripts: metadata.availableScripts };
+    return { ...summary, testCommandDetected: Boolean(metadata.testCommand), detectedFrameworks: metadata.detectedFrameworks, databaseHints: metadata.databaseHints, availableScripts: metadata.availableScripts,
+      ...(metadata.runtimeCommandCandidate ? { runtimeCommandCandidate: metadata.runtimeCommandCandidate } : {}) };
   }
   async cleanup(): Promise<void> {
     if (!this.container) return;

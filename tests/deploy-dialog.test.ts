@@ -59,3 +59,23 @@ it("does not swallow cancellation of a model question as an LLM outage", async (
   await expect(configureDeployment({ ...analysis, hasStartCommand: true }, deploymentSettings(), AbortSignal.timeout(1000))).rejects.toThrow("отменена");
   expect(mocks.advice).toHaveBeenCalledTimes(1); expect(mocks.confirm).not.toHaveBeenCalled();
 });
+
+it("offers the runtime command before building and applies it only after the operator accepts", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.select.mockImplementation(async (options) => options.initialValue);
+  mocks.text.mockImplementation(async (options) => options.defaultValue ?? "");
+  const analysis = { ...JSON.parse(planningInput).analysis, runtimeCommandCandidate: "node src/server/index.js", isStaticFrontend: false, detectedFrameworks: ["express", "react"] };
+  mocks.confirm.mockResolvedValue(false);
+  expect((await configureDeployment(analysis, deploymentSettings(), AbortSignal.timeout(1000), false)).startCommand).toBeUndefined();
+  mocks.confirm.mockImplementation(async (options) => options.message.startsWith("Запускать готовый сервер"));
+  expect((await configureDeployment(analysis, deploymentSettings(), AbortSignal.timeout(1000), false)).startCommand).toBe("node src/server/index.js");
+});
+
+it("keeps technical prompts and model limits out of basic mode while inferring the project port", async () => {
+  const output = vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.confirm.mockResolvedValue(false);
+  const result = await configureDeployment({ ...analysis, hasStartCommand: true, portHints: [3000] }, deploymentSettings(), AbortSignal.timeout(1000), false, false, { advanced: false, affordableProfiles: ["small"] });
+  expect(result).toMatchObject({ port: 3000, profile: "small" });
+  expect(mocks.text).not.toHaveBeenCalled(); expect(mocks.select).not.toHaveBeenCalled();
+  expect(output.mock.calls.flat().join(" ")).not.toMatch(/токен|лимит.*LLM|HTTP-порт|vCPU/i);
+});

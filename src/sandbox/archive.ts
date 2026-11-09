@@ -22,6 +22,8 @@ export function excludedSource(name: string, dependencies = true): boolean {
 // Never call tar's filesystem extractor on untrusted output. Only create fresh regular files.
 export async function extractArchive(archive: string, destination: string, options: {
   maxBytes: number; gzip?: boolean; stripRoot?: boolean; source?: boolean;
+  executablePaths?: Set<string>;
+  sourcePaths?: ReadonlySet<string>;
 }): Promise<void> {
   await mkdir(destination, { recursive: true, mode: 0o700 });
   const extract = tar.extract();
@@ -38,6 +40,7 @@ export async function extractArchive(archive: string, destination: string, optio
         name = parts.slice(1).join("/");
         if (!name && header.type === "directory") { stream.resume(); next(); return; }
       }
+      if (options.source && options.sourcePaths && ![...options.sourcePaths].some(selected => selected === name || selected.startsWith(`${name}/`))) { stream.resume(); next(); return; }
       if (!name || !["file", "directory"].includes(header.type ?? "")) throw new Error("Ссылки и специальные файлы в архиве запрещены.");
       if (options.source && excludedSource(name)) { stream.resume(); next(); return; }
       if (!options.source && (excludedSource(name, false) || /\.node$/i.test(name))) {
@@ -52,6 +55,7 @@ export async function extractArchive(archive: string, destination: string, optio
       if ((header.size ?? 0) > 16 * 1024 * 1024 || bytes > options.maxBytes) throw new Error("Архив превышает лимит размера.");
       await mkdir(path.dirname(target), { recursive: true });
       await pipeline(stream, createWriteStream(target, { flags: "wx", mode: 0o644 }));
+      if (options.source && ((header.mode ?? 0) & 0o111)) options.executablePaths?.add(name);
       next();
     })().catch((error: Error) => extract.destroy(error));
   });
@@ -64,7 +68,7 @@ export async function extractArchive(archive: string, destination: string, optio
   else await pipeline(source, limit, extract);
 }
 
-export async function packSource(directory: string, archive: string): Promise<void> {
+export async function packSource(directory: string, archive: string, executablePaths?: ReadonlySet<string>): Promise<void> {
   const pack = tar.pack();
   const finished = pipeline(pack, createWriteStream(archive, { flags: "wx", mode: 0o600 }));
   async function walk(root: string, prefix = ""): Promise<void> {
@@ -77,8 +81,9 @@ export async function packSource(directory: string, archive: string): Promise<vo
         await new Promise<void>((resolve, reject) => pack.entry({ name, type: "directory", mode: 0o755, uid: 1000, gid: 1000 }, (e) => e ? reject(e) : resolve()));
         await walk(file, name);
       } else {
-        const size = (await stat(file)).size;
-        const entry = pack.entry({ name, size, mode: 0o644, uid: 1000, gid: 1000 });
+        const info = await stat(file);
+        const executable = executablePaths ? executablePaths.has(name) : Boolean(info.mode & 0o111);
+        const entry = pack.entry({ name, size: info.size, mode: executable ? 0o755 : 0o644, uid: 1000, gid: 1000 });
         await pipeline(createReadStream(file), entry);
       }
     }

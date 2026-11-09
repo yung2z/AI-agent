@@ -2,3 +2,4 @@
 export class SafeModelError extends Error {}
 export class InvalidModelJsonError extends SafeModelError {}
 export class DeploymentCancelledError extends Error {}
+export class TransientBuildInfrastructureError extends Error {}

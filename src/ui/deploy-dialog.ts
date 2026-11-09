@@ -4,84 +4,102 @@ import { deploymentSettings, type DeploymentSettings } from "../deploy/settings.
 import { createLlmClient } from "../llm/client.js";
 import { loadLlmConfig } from "../config.js";
 import { hint } from "./project-prompt.js";
-import { DeploymentCancelledError } from "../domain/errors.js";
+import { DeploymentCancelledError, SafeModelError } from "../domain/errors.js";
 
 function answer<T>(value: T): Exclude<T, symbol> {
   if (isCancel(value)) throw new DeploymentCancelledError("Настройка деплоя отменена.");
   return value as Exclude<T, symbol>;
 }
-export async function configureDeployment(analysis: ProjectAnalysis, defaults: DeploymentSettings, signal: AbortSignal, llm = true, portProvided = false): Promise<DeploymentSettings> {
-  console.error(`\nПроект: ${analysis.detectedFrameworks.join(", ") || analysis.providers.join(", ")}. Сборка: Railpack → BuildKit → Container Apps.`);
+export async function configureDeployment(analysis: ProjectAnalysis, defaults: DeploymentSettings, signal: AbortSignal, llm = true, portProvided = false,
+  experience: { advanced: boolean; affordableProfiles?: DeploymentSettings["profile"][] } = { advanced: true }): Promise<DeploymentSettings> {
+  const advanced = experience.advanced;
+  console.error(`\nНайдено приложение: ${analysis.detectedFrameworks.join(" + ") || analysis.providers.join(", ")}.`);
   const common = { output: process.stderr, signal };
   const settings = deploymentSettings(defaults);
-  settings.kind = answer(await select({ ...common, message: "Что разворачиваем?",
+  if (advanced) settings.kind = answer(await select({ ...common, message: "Что разворачиваем?",
     initialValue: settings.kind !== "auto" ? settings.kind : analysis.isStaticFrontend || analysis.detectedFrameworks.includes("vite") ? "frontend" : "backend",
     options: [{ value: "frontend" as const, label: "Фронтенд: собрать статику и раздавать через веб-сервер" },
       { value: "backend" as const, label: "Backend: запустить HTTP-сервер найденного стека" },
       { value: "auto" as const, label: "Доверить определение Railpack" }] }));
-  if (settings.kind === "frontend") settings.staticDirectory = answer(await text({ ...common,
+  else if (settings.kind === "auto") settings.kind = analysis.isStaticFrontend || analysis.detectedFrameworks.includes("vite") ? "frontend" : "backend";
+  if (advanced && settings.kind === "frontend") settings.staticDirectory = answer(await text({ ...common,
     message: "Каталог результата сборки", placeholder: "dist для Vite, build для CRA", defaultValue: settings.staticDirectory,
     validate: (value) => /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(value?.trim() || settings.staticDirectory) ? undefined : "Относительный каталог без .., например dist." }));
   if (settings.kind === "backend" && analysis.portHints?.length) {
-    console.error(hint(`В исходниках найдены порты: ${analysis.portHints.join(", ")}. Проверьте порт HTTP-сервера.`));
+    if (advanced) console.error(hint(`В исходниках найдены порты: ${analysis.portHints.join(", ")}. Проверьте порт HTTP-сервера.`));
     if (!portProvided && analysis.portHints.length === 1) settings.port = analysis.portHints[0]!;
   }
-  settings.port = Number(answer(await text({ ...common, message: "HTTP-порт приложения (слушать 0.0.0.0)",
+  if (advanced) settings.port = Number(answer(await text({ ...common, message: "HTTP-порт приложения (слушать 0.0.0.0)",
     placeholder: String(settings.port), defaultValue: String(settings.port),
     validate: (value) => {
       const port = value?.trim() || String(settings.port);
       return /^\d+$/.test(port) && Number(port) >= 1025 && Number(port) <= 65535 ? undefined : "Порт от 1025 до 65535.";
     } })));
-  settings.healthPath = answer(await text({ ...common, message: "Путь HTTP-проверки (должен отвечать 2xx/3xx)",
+  if (advanced) settings.healthPath = answer(await text({ ...common, message: "Путь HTTP-проверки (должен отвечать 2xx/3xx)",
     placeholder: "/ или /health", defaultValue: settings.healthPath,
     validate: (value) => {
       const route = value?.trim() || settings.healthPath;
       return /^\/[a-zA-Z0-9/_-]*$/.test(route) && !route.startsWith("//") ? undefined : "Например / или /health.";
     } }));
+  if (settings.kind !== "frontend" && !settings.startCommand && analysis.runtimeCommandCandidate) {
+    console.error(hint("Проект повторяет сборку при старте. Можно настроить запуск уже собранного сервера, сохранив исходники."));
+    if (answer(await confirm({ ...common, message: advanced ? `Запускать готовый сервер командой ${analysis.runtimeCommandCandidate}?` : "Настроить запуск готового сервера без повторной сборки?", initialValue: true }))) {
+      settings.startCommand = analysis.runtimeCommandCandidate;
+    }
+  }
   if (settings.kind !== "frontend" && !analysis.hasStartCommand && !analysis.isStaticFrontend && !settings.startCommand) {
     settings.startCommand = answer(await text({ ...common, message: "Railpack не нашёл запуск. Как запускать сервер?",
-      placeholder: analysis.runtime === "python" ? "uvicorn main:app --host 0.0.0.0 --port $PORT" : analysis.runtime === "go" ? "./out" : "Например: node server.js",
+      placeholder: "Команда HTTP-сервера, слушающего 0.0.0.0 и выбранный PORT",
       validate: (value) => value?.trim() && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите команду запуска." }));
   }
-  const rps = answer(await text({ ...common, message: "Ожидаемая нагрузка, запросов в секунду (можно пропустить)",
+  const rps = advanced ? answer(await text({ ...common, message: "Ожидаемая нагрузка, запросов в секунду (можно пропустить)",
     placeholder: "Например: 10; это ориентир для начальной конфигурации",
-    validate: (value) => !value || /^\d{1,7}$/.test(value) && Number(value) <= 1_000_000 ? undefined : "Целое число от 0 до 1000000." }));
+    validate: (value) => !value || /^\d{1,7}$/.test(value) && Number(value) <= 1_000_000 ? undefined : "Целое число от 0 до 1000000." })) : "";
   settings.expectedRps = rps ? Number(rps) : null;
+  if (advanced && analysis.testCommandDetected === false && !settings.testCommand) {
+    const command = answer(await text({ ...common, message: "Команда тестов проекта (пусто — тесты не предоставлены)", placeholder: "Команда будет выполнена внутри сборочного контейнера",
+      validate: (value) => !value || value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Однострочная команда до 300 символов." }));
+    if (command) settings.testCommand = command;
+  }
   let recommendation = settings.expectedRps !== null && settings.expectedRps > 10 ? "standard" as const : settings.profile;
   if (llm) {
     try {
-      console.error(hint("Запрашиваем у LLM рекомендацию по нормализованным фактам; значения переменных не передаются."));
+      console.error(hint("Подбираем настройки приложения…"));
       const client = createLlmClient(loadLlmConfig());
       const advice = await client.requestDeploymentAdvice(analysis, settings.expectedRps);
       signal.throwIfAborted(); recommendation = advice.profile;
-      console.error(`Рекомендация LLM: ${advice.explanation}`);
+      if (advanced) console.error(`Рекомендация: ${advice.explanation}`);
       const questions = advice.questions?.length ? advice.questions : [
         { topic: "purpose", text: "Это тестовый запуск или рабочее приложение?" },
         { topic: "cold-start", text: "Важен ли быстрый ответ после долгого простоя?" },
       ];
       for (const question of questions) {
-        if (question.topic === "purpose") settings.purpose = answer(await select({ ...common, message: `${advice.questions?.length ? "Вопрос модели" : "Уточнение"}: ${question.text}`,
+        if (question.topic === "purpose") settings.purpose = answer(await select({ ...common, message: advanced ? `${advice.questions?.length ? "Вопрос модели" : "Уточнение"}: ${question.text}` : "Для чего запускаете приложение?",
           initialValue: settings.purpose, options: [{ value: "test" as const, label: "Тест / демо" }, { value: "production" as const, label: "Рабочее приложение" }] }));
         else {
-          console.error(hint(question.text));
-          settings.keepWarm = answer(await confirm({ ...common, message: "Держать 1 экземпляр постоянно? Это убирает холодный старт, но оплачивается и без запросов.", initialValue: settings.keepWarm }));
+          if (advanced) console.error(hint(question.text));
+          settings.keepWarm = answer(await confirm({ ...common, message: advanced ? "Держать 1 экземпляр постоянно? Это убирает холодный старт, но оплачивается и без запросов." : "Держать приложение постоянно готовым? Это дороже; иначе первое открытие после простоя может задержаться.", initialValue: settings.keepWarm }));
         }
       }
       if (questions.length) {
-        console.error(hint("Уточняем план у модели с учётом ответов..."));
+        console.error(hint("Уточняем настройки с учётом ответов…"));
         const updated = await client.requestDeploymentAdvice(analysis, settings.expectedRps, { purpose: settings.purpose, keepWarm: settings.keepWarm });
         signal.throwIfAborted(); recommendation = updated.profile;
-        console.error(`План модели: ${updated.explanation}`);
+        if (advanced) console.error(`Уточнённый план: ${updated.explanation}`);
       }
-    } catch (error) { if (error instanceof DeploymentCancelledError) throw error; signal.throwIfAborted(); console.error(hint("LLM недоступна; продолжаем с выбором конфигурации вручную.")); }
+    } catch (error) { if (error instanceof DeploymentCancelledError) throw error; signal.throwIfAborted(); if (advanced && error instanceof SafeModelError) console.error(hint(error.message)); console.error(hint("Дополнительные рекомендации недоступны; продолжаем с базовыми настройками.")); }
   }
-  settings.profile = answer(await select({ ...common, message: "Ресурсы Container Service (начальная оценка, максимум 1 экземпляр)",
+  if (experience.affordableProfiles && !experience.affordableProfiles.includes(recommendation)) recommendation = experience.affordableProfiles[0] ?? settings.profile;
+  if (advanced) settings.profile = answer(await select({ ...common, message: "Ресурсы Container Service (начальная оценка, максимум 1 экземпляр)",
     initialValue: recommendation, options: [
       { value: "small" as const, label: "Тестовый: 0.2 vCPU / 512 МиБ" },
       { value: "standard" as const, label: "Стандартный: 1 vCPU / 2 ГиБ" },
     ] }));
-  console.error(hint("RPS не гарантируется: итоговый размер уточняется нагрузочным тестом. Профили зависят от доступности в проекте Cloud.ru."));
+  else settings.profile = recommendation;
+  if (advanced) console.error(hint("RPS не гарантируется: итоговый размер уточняется нагрузочным тестом."));
+  if (analysis.databaseHints.length && !settings.database) console.error(hint(`Найдены библиотеки внешних сервисов ${analysis.databaseHints.join(", ")}. При необходимости укажите подключения в переменных приложения.`));
   for (const variable of analysis.environmentVariables ?? []) {
+    if(settings.database?.mode==='managed'&&variable.name===settings.database.connectionVariable)continue;
     const target = variable.phase === "build" ? settings.buildEnv : settings.env;
     if (Object.hasOwn(target, variable.name)) continue;
     try { deploymentSettings(variable.phase === "build" ? { buildEnv: { [variable.name]: "" } } : { env: { [variable.name]: "" } }); }
@@ -90,6 +108,9 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       ? answer(await text({ ...common, message: `В коде найдена ${variable.name}. Публичное значение сборки (пусто — пропустить)`, placeholder: "Значение будет видно в браузере" }))
       : answer(await password({ ...common, message: `В коде найдена ${variable.name}. Значение runtime (пусто — пропустить)` }));
     if (value) target[variable.name] = value;
+  }
+  if(settings.database?.mode==='existing'&&!settings.env[settings.database.connectionVariable]){
+    settings.env[settings.database.connectionVariable]=answer(await password({...common,message:'Строка подключения существующей PostgreSQL (скрыто)'}));
   }
   if (answer(await confirm({ ...common, message: "Добавить переменные приложения или публичные переменные сборки?", initialValue: false }))) {
     const names = answer(await text({ ...common, message: "Имена переменных через запятую; назначение выберем для каждой",
@@ -109,6 +130,15 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       delete settings.env[name]; delete settings.buildEnv[name];
       if (phase === "build") settings.buildEnv[name] = answer(await text({ ...common, message: `${name}: публичное значение сборки`, placeholder: "https://api.example.com" }));
       else settings.env[name] = answer(await password({ ...common, message: `${name}: значение runtime (скрыто)` }));
+    }
+  }
+  if(settings.database&&!settings.database.migrationCommand&&analysis.availableScripts.includes('migrate')){
+    const runMigration=answer(await confirm({...common,message:settings.database.mode==='existing'
+      ?'В проекте есть миграции. Разрешить подготовку таблиц в существующей БД перед запуском?'
+      :'В проекте есть миграции. Подготовить таблицы перед первым запуском?',initialValue:false}));
+    if(runMigration){
+      settings.database.migrationCommand=answer(await text({...common,message:'Команда подготовки базы из документации проекта',
+        placeholder:'Например npm run migrate up',validate:value=>value?.trim()&&value.length<=300&&!/[\x00-\x1f\x7f]/.test(value)?undefined:'Укажите однострочную команду до 300 символов.'}));
     }
   }
   return deploymentSettings(settings);

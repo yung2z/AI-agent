@@ -5,7 +5,7 @@ import { ResourceRecommendationSchema } from "./resource-recommendation.js";
 export const DeploymentPlanSchema = z.strictObject({
   schemaVersion: z.literal(1),
   summary: z.string().min(1).max(1000),
-  strategy: z.enum(["single-vm-compose", "static-object-storage", "undetermined"]),
+  strategy: z.enum(["single-http-container", "single-vm-managed-postgres", "single-vm-compose", "static-object-storage", "undetermined"]),
   services: z.array(z.enum(["frontend", "backend", "worker", "postgres"])).max(4),
   resources: ResourceRecommendationSchema.nullable(),
   infrastructure: z.strictObject({

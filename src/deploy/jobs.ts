@@ -3,6 +3,7 @@ import path from "node:path";
 import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
 import { runProcess } from "../sandbox/process.js";
+import { requireLinuxDocker } from "../sandbox/docker-availability.js";
 
 export const JobSchema = z.object({
   id: z.uuid(), status: z.enum(["preparing", "analyzing", "dependencies", "building", "awaiting-approval", "publishing", "starting", "completed", "failed", "cancelled", "cleanup-required", "built"]),
@@ -11,14 +12,24 @@ export const JobSchema = z.object({
   createAttempted: z.boolean().default(false), url: z.string().optional(), error: z.string().optional(),
   deployed: z.boolean().default(false),
   publishAttempted: z.boolean().default(false),
+  deploymentTarget: z.enum(["container-apps", "vm", "local-compose", "local-kubernetes", "managed-kubernetes"]).optional(),
+  planDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  monthlyInfrastructureKopecks: z.number().int().nonnegative().optional(),
+  projectKey: z.string().regex(/^[a-f0-9]{64}$/).optional(), projectName: z.string().max(150).optional(),
+  monthlyBudgetRub: z.number().int().positive().optional(),
 });
 export type DeploymentJob = z.infer<typeof JobSchema>;
 export const JOBS_ROOT = path.resolve(".deploy-agent", "jobs");
 export async function saveJob(directory: string, job: DeploymentJob): Promise<void> {
   JobSchema.parse(job);
-  await writeFile(path.join(directory, "job.next.json"), JSON.stringify(job, null, 2), { mode: 0o600 });
+  await writeJournal(path.join(directory, "job.json"), job);
+}
+export async function writeJournal(filename: string, value: unknown): Promise<void> {
+  const parsed = path.parse(filename);
+  const temporary = path.join(parsed.dir, `${parsed.name}.next${parsed.ext}`);
+  await writeFile(temporary, JSON.stringify(value, null, 2), { mode: 0o600 });
   for (let attempt = 0; ; attempt++) {
-    try { await rename(path.join(directory, "job.next.json"), path.join(directory, "job.json")); break; }
+    try { await rename(temporary, filename); break; }
     catch (error) {
       if (attempt >= 4 || !["EPERM", "EACCES", "EBUSY"].includes((error as NodeJS.ErrnoException).code ?? "")) throw error;
       await delay(50 * (attempt + 1));
@@ -57,7 +68,8 @@ export async function acquireDeployLock(root = JOBS_ROOT): Promise<() => Promise
   throw new Error("Не удалось заблокировать очередь деплоя.");
 }
 export async function cleanupExpiredContainers(): Promise<void> {
-  const ids = await runProcess("docker", ["ps", "-aq", "--filter", "label=deploy-agent.managed=true"], { timeoutMs: 15_000 });
+  await requireLinuxDocker();
+  const ids = await runProcess("docker", ["ps", "-aq", "--filter", "label=deploy-agent.managed=true"], { timeoutMs: 15_000, label: "Проверка временных контейнеров Docker" });
   for (const id of ids.split(/\s+/).filter(Boolean)) {
     if (!/^[a-f0-9]{12,64}$/.test(id)) throw new Error("Недопустимый ID Docker.");
     const value = await runProcess("docker", ["inspect", "--format", '{{index .Config.Labels "deploy-agent.expires"}}', id]);
@@ -82,7 +94,7 @@ export async function loadJobs(root = JOBS_ROOT): Promise<{ directory: string; j
 
 export async function cleanupWorkspace(directory: string, id: string, root = JOBS_ROOT): Promise<void> {
   if (path.dirname(directory) !== root || path.basename(directory) !== id || !z.uuid().safeParse(id).success) throw new Error("Недопустимый путь очистки задания.");
-  for (const name of ["source", "context", "docker-auth", "source.tar.gz", "snapshot.tar", "artifacts.tar", "build-source.tar", "railpack-plan.json", "image.tar", "runtime.env"]) {
+  for (const name of ["source", "context", "docker-auth", "source.tar.gz", "snapshot.tar", "artifacts.tar", "build-source.tar", "railpack-plan.json", "image.tar", "runtime.env", "runtime-stdout.log", "runtime-stderr.log"]) {
     await rm(path.join(directory, name), { recursive: true, force: true });
   }
 }

@@ -4,6 +4,7 @@ import { tmpdir } from "node:os";
 import path from "node:path";
 import { deployProject } from "../src/deploy/orchestrator.js";
 import { runProcess } from "../src/sandbox/process.js";
+import { loadJobs } from "../src/deploy/jobs.js";
 
 it.skipIf(process.env.RUN_RAILPACK_TESTS !== "1")("executes real Railpack tests without agent secrets/socket, and a failing test prevents publication", async () => {
   const parent = await realpath(tmpdir());
@@ -33,6 +34,14 @@ test('no control-plane credentials or sockets',()=>{
     await expect(deployProject(source, { approve: async () => true }, {
       jobsRoot: path.join(root, "jobs"), publishImage, publisher,
     })).rejects.toThrow("Сборка образа Railpack / BuildKit");
+    const failed = (await loadJobs(path.join(root, "jobs"))).find(({ job }) => job.status === "failed");
+    expect(failed).toBeDefined();
+    const failureLog = await readFile(path.join(failed!.directory, "build.log"), "utf8");
+    await mkdir(path.resolve(".deploy-agent", "verification"), { recursive: true });
+    await writeFile(path.resolve(".deploy-agent", "verification", "node-failing-test.log"), failureLog, { mode: 0o600 });
+    const daemonLog = await readFile(path.join(failed!.directory, "builder-stderr.log"), "utf8").catch(() => "");
+    await writeFile(path.resolve(".deploy-agent", "verification", "node-builder.log"), daemonLog, { mode: 0o600 });
+    expect(failureLog).toContain("intentional project test failure");
     expect(publishImage).not.toHaveBeenCalled(); expect(publisher.create).not.toHaveBeenCalled();
   } finally {
     vi.unstubAllEnvs();

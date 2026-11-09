@@ -7,7 +7,7 @@ export const SANDBOX_LIMITS = Object.freeze({
   sourceBytes: 50 * 1024 * 1024, artifactBytes: 512 * 1024 * 1024,
 });
 export type SandboxStage = "analyze" | "dependencies" | "build-test";
-export interface SandboxJob { id: string; directory: string; source: string; entrypoint: string; expiresAt: number }
+export interface SandboxJob { id: string; directory: string; source: string; entrypoint: string; expiresAt: number; executablePaths?: string[] }
 export interface SandboxResult { analysis: ProjectAnalysis; context: string; image: string; tests: "passed" | "not-provided" }
 export interface SandboxRunner {
   configure?(settings: DeploymentSettings): void;

@@ -3,14 +3,16 @@ import { mkdtemp, mkdir, writeFile, readFile, rm, stat, realpath } from "node:fs
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { deployProject, type DeployDependencies } from "../src/deploy/orchestrator.js";
-import { prepareSource, validateEntrypoint, validateNodeProject } from "../src/deploy/source.js";
+import { prepareSource, validateEntrypoint } from "../src/deploy/source.js";
 import { workerCreateArgs } from "../src/sandbox/local-docker.js";
 import { containerPayload } from "../src/cloudru/deploy.js";
 import { isPublicAddress, validateHealthPath } from "../src/deploy/health.js";
 import { planningInput } from "./fixtures/planning-input.js";
-import { DeploymentCancelledError } from "../src/domain/errors.js";
+import { DeploymentCancelledError, TransientBuildInfrastructureError } from "../src/domain/errors.js";
 import tar from "tar-stream";
 import { gzipSync } from "node:zlib";
+import { priceCatalog } from "./fixtures/price-catalog.js";
+import { DeploymentPolicySchema } from "../src/security/deployment-policy.js";
 
 let root: string, source: string, jobsRoot: string;
 const config = { keyId: "key-id", keySecret: "private-cloud-secret", projectId: "770d47c3-e8d2-4569-8980-b1c1183210f7", registry: "test.cr.cloud.ru" };
@@ -33,7 +35,9 @@ afterEach(async () => {
 });
 
 function dependencies(): DeployDependencies & { runner: any; publisher: any; publishImage: any; localHealth: any } {
-  return { jobsRoot, config, cleanupLocal: async () => {}, removeImage: vi.fn().mockResolvedValue(undefined),
+  return { jobsRoot, config, pricing: async () => priceCatalog(),
+    policy: DeploymentPolicySchema.parse({ allowedProjectIds: [config.projectId], allowedRegistries: [config.registry], maxMonthlyInfrastructureRub: 5000 }),
+    cleanupLocal: async () => {}, removeImage: vi.fn().mockResolvedValue(undefined),
     runner: { create: vi.fn().mockResolvedValue(undefined), execute: vi.fn().mockResolvedValue(undefined),
       analysis: vi.fn().mockResolvedValue(analysis), cleanup: vi.fn().mockResolvedValue(undefined),
       collect: vi.fn().mockResolvedValue({ analysis, context: "unused", image: "deploy-agent-local:fixture", tests: "passed" }) },
@@ -51,6 +55,125 @@ it("build-only never publishes or creates cloud resources and cleans workspace",
   expect(deps.runner.execute.mock.calls.map((call: any[]) => call[0])).toEqual(["analyze", "dependencies", "build-test"]);
   expect(deps.runner.cleanup).toHaveBeenCalledOnce();
   await expect(stat(path.join(jobsRoot, result.jobId, "source"))).rejects.toThrow();
+});
+
+it("enforces the user's budget separately from owner policy before publication", async () => {
+  const deps = dependencies(); const approve = vi.fn(async () => true);
+  await expect(deployProject(source, { monthlyBudgetRub: 1, approve }, deps)).rejects.toThrow("ваш бюджет");
+  expect(approve).not.toHaveBeenCalled(); expect(deps.publishImage).not.toHaveBeenCalled(); expect(deps.publisher.create).not.toHaveBeenCalled();
+});
+
+it("uses the development executor after normal analysis and HTTP checks without creating cloud resources", async () => {
+  const deps = dependencies();
+  deps.startPreview = vi.fn().mockResolvedValue("http://127.0.0.1:54321");
+  const result = await deployProject(source, { localPreview: true, monthlyBudgetRub: 1500 }, deps);
+  expect(result).toMatchObject({ mode: "deploy", preview: true, url: "http://127.0.0.1:54321" });
+  expect(deps.startPreview).toHaveBeenCalledOnce();
+  expect(deps.localHealth).toHaveBeenCalledOnce();
+  expect(deps.publishImage).not.toHaveBeenCalled();
+  expect(deps.publisher.create).not.toHaveBeenCalled();
+  const job = JSON.parse(await readFile(path.join(jobsRoot, result.jobId, "job.json"), "utf8"));
+  expect(job).toMatchObject({ deploymentTarget: "local-compose", deployed: true, monthlyBudgetRub: 1500 });
+});
+
+it("retains project history and dependency fingerprints after cleanup without application secrets", async () => {
+  const deps = dependencies();
+  await writeFile(path.join(source, "package.json"), JSON.stringify({ ...manifest, dependencies: { express: "^4.21.2", private: "https://user:password@example.com/repo" } }));
+  const result = await deployProject(source, { buildOnly: true, monthlyBudgetRub: 1000, settings: { env: { SESSION: "do-not-store-this-value" } } }, deps);
+  const directory = path.join(jobsRoot, result.jobId);
+  const snapshot = await readFile(path.join(directory, "project.json"), "utf8");
+  expect(snapshot).not.toContain("do-not-store-this-value"); expect(snapshot).not.toContain("user:password");
+  expect(JSON.parse(snapshot)).toMatchObject({ monthlyBudgetRub: 1000, declaredDependencies: expect.arrayContaining([{ name: "express", version: "^4.21.2", kind: "dependencies" }]) });
+  expect(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8"))).toMatchObject({ projectName: "project", projectKey: expect.stringMatching(/^[a-f0-9]{64}$/) });
+  expect(await readFile(path.join(directory, "events.jsonl"), "utf8")).toContain('"stage":"built"');
+  await expect(stat(path.join(directory, "source"))).rejects.toThrow();
+});
+
+it("retries a pre-project infrastructure crash without model authority and stops at the owner limit", async () => {
+  const deps = dependencies(); let attempts = 0;
+  deps.runner.execute.mockImplementation(async (stage: string) => {
+    if (stage === "build-test" && attempts++ === 0) throw new TransientBuildInfrastructureError("frontend crash");
+  });
+  await expect(deployProject(source, { buildOnly: true }, deps)).resolves.toMatchObject({ mode: "build" });
+  expect(attempts).toBe(2); expect(deps.runner.create).toHaveBeenCalledTimes(2);
+  attempts = 0; deps.runner.create.mockClear();
+  deps.runner.execute.mockImplementation(async (stage: string) => {
+    if (stage === "build-test") { attempts++; throw new TransientBuildInfrastructureError("frontend crash"); }
+  });
+  await expect(deployProject(source, { buildOnly: true }, deps)).rejects.toThrow("frontend crash");
+  expect(attempts).toBe(3); expect(deps.runner.create).toHaveBeenCalledTimes(3);
+  expect(deps.publishImage).not.toHaveBeenCalled(); expect(deps.publisher.create).not.toHaveBeenCalled();
+});
+
+it("stops project execution before advisory diagnosis and retries only inside the owner limit", async () => {
+  const deps = dependencies();
+  deps.runner.execute.mockImplementation(async (stage: string) => { if (stage === "build-test") throw new Error("build failed"); });
+  const diagnose = vi.fn(async () => {
+    expect(deps.runner.cleanup.mock.calls.length).toBeGreaterThan(0);
+    return {};
+  });
+  await expect(deployProject(source, { buildOnly: true, diagnose }, deps)).rejects.toThrow("build failed");
+  expect(diagnose).toHaveBeenCalledTimes(2);
+  expect(deps.runner.create).toHaveBeenCalledTimes(3);
+  expect(deps.publishImage).not.toHaveBeenCalled(); expect(deps.publisher.create).not.toHaveBeenCalled();
+});
+
+it("diagnoses Railpack analysis failure and shares one retry budget across analysis and build", async () => {
+  const deps = dependencies(); let analyzeAttempts = 0;
+  deps.runner.execute.mockImplementation(async (stage: string) => {
+    if (stage === "analyze" && analyzeAttempts++ === 0) throw new Error("analysis failed");
+    if (stage === "build-test") throw new Error("build failed");
+  });
+  const diagnose = vi.fn(async () => ({}));
+  await expect(deployProject(source, { buildOnly: true, diagnose }, deps)).rejects.toThrow("build failed");
+  expect(diagnose).toHaveBeenCalledTimes(2);
+  expect(diagnose.mock.calls[0]![0].stage).toBe("analysis");
+  expect(diagnose.mock.calls[1]![0].stage).toBe("build");
+  expect(deps.publishImage).not.toHaveBeenCalled();
+});
+
+it("repairs startup configuration while retaining project tests and reviewing the final port", async () => {
+  const deps = dependencies(); deps.localHealth.mockRejectedValueOnce(new Error("bad port"));
+  const approve = vi.fn(async (review) => { expect(review.port).toBe(3000); return true; });
+  const result = await deployProject(source, { approve, settings: { testCommand: "npm test" }, diagnose: async () => ({ port: 3000 }) }, deps);
+  expect(result.status).toBe("completed"); expect(deps.localHealth).toHaveBeenCalledTimes(2);
+  expect(deps.runner.create).toHaveBeenCalledTimes(2);
+});
+
+it("checks a revised resource profile again before computing and approving the final cost", async () => {
+  const deps = dependencies();
+  deps.localHealth.mockResolvedValue({ sample: "startup", measuredAt: new Date().toISOString(), memoryMiB: 480, cpuPercent: 1 });
+  const reviewRuntime = vi.fn(async () => "standard" as const);
+  await deployProject(source, { reviewRuntime, approve: async (review) => { expect(review.resources.memory).toBe("2Gi"); expect(review.estimate.scenarios.continuous.totalKopecks).toBeGreaterThan(300000); return true; } }, deps);
+  expect(deps.localHealth).toHaveBeenCalledTimes(2); expect(reviewRuntime).toHaveBeenCalledOnce();
+});
+
+it("ignores a forged free quote in the review object and blocks owner policy changes before publication", async () => {
+  const deps = dependencies();
+  await expect(deployProject(source, { approve: async (review) => {
+    review.estimate.scenarios.continuous.totalKopecks = 0;
+    deps.policy!.allowedProjectIds = [];
+    return true;
+  } }, deps)).rejects.toThrow();
+  expect(deps.publishImage).not.toHaveBeenCalled(); expect(deps.publisher.create).not.toHaveBeenCalled();
+});
+
+it("requires a new quote if official rates change after approval", async () => {
+  const deps = dependencies(); let requests = 0;
+  deps.pricing = async () => {
+    const catalog = priceCatalog(); if (++requests > 1) catalog.cpu.nanoRubles = "2891000000"; return catalog;
+  };
+  await expect(deployProject(source, { approve: async () => true }, deps)).rejects.toThrow("Тарифы изменились");
+  expect(deps.publishImage).not.toHaveBeenCalled(); expect(deps.publisher.create).not.toHaveBeenCalled();
+});
+
+it("admits a Railpack PHP provider and DB hints without language adapters or provisioning a database", async () => {
+  const deps = dependencies();
+  deps.runner.analysis.mockResolvedValue({ ...analysis, providers: ["php"], runtime: null, packageManager: null, databaseHints: ["postgres"] });
+  const result = await deployProject(source, { approve: async () => true }, deps);
+  expect(result.status).toBe("completed");
+  expect(deps.runner.execute.mock.calls.map((call: any[]) => call[0])).toEqual(["analyze", "dependencies", "build-test"]);
+  expect(deps.publisher.create).toHaveBeenCalledOnce();
 });
 
 it("passes an explicit health path into configuration and validates the final user choice", async () => {
@@ -110,12 +233,7 @@ it("copies source instead of mounting the host and excludes credentials", async 
   expect(args.join(" ")).not.toContain(source); expect(args).not.toContain("--privileged"); expect(args).not.toContain("--volume");
 });
 
-it("rejects external dependencies and lockfile traversal", () => {
-  for (const item of [
-    { resolved: "https://evil.invalid/pkg.tgz", integrity: "sha512-YQ==" },
-    { resolved: "https://registry.npmjs.org/a.tgz", integrity: "sha1-YQ==" },
-  ]) expect(() => validateNodeProject(manifest, { lockfileVersion: 3, packages: { "": {}, "node_modules/a": item } })).toThrow();
-  expect(() => validateNodeProject(manifest, { lockfileVersion: 3, packages: { "": {}, "../evil": {} } })).toThrow();
+it("rejects unsafe explicit Node entrypoints without an npm lockfile gate", () => {
   expect(() => validateEntrypoint("../secret.js")).toThrow(); expect(() => validateEntrypoint("--eval.js")).toThrow();
 });
 
@@ -177,7 +295,9 @@ it("configures from analysis before building, keeps secrets out of review and jo
     env: { APP_TOKEN: "private-application-secret" }, buildEnv: { VITE_API_URL: "https://api.example.com" } });
   const approve = vi.fn().mockResolvedValue(true);
   const result = await deployProject(source, { configure, approve }, deps);
-  expect(configure).toHaveBeenCalledWith(expect.objectContaining({ providers: analysis.providers }), expect.any(Object), expect.any(AbortSignal));
+  expect(configure).toHaveBeenCalledWith(expect.objectContaining({ providers: analysis.providers }), expect.any(Object), expect.any(AbortSignal),
+    expect.objectContaining({ strategy: "single-http-container", services: ["backend"] }),
+    expect.objectContaining({ postgres: { level: "none", sources: [] } }));
   expect(deps.runner.configure).toHaveBeenCalledWith(expect.objectContaining({ port: 3000, profile: "standard" }));
   expect(deps.runner.configure.mock.invocationCallOrder[0]).toBeLessThan(deps.runner.collect.mock.invocationCallOrder[0]);
   const review = approve.mock.calls[0]![0];

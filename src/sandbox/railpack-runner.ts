@@ -6,25 +6,21 @@ import { LocalDockerRunner, removeSandboxContainer } from "./local-docker.js";
 import { packSource } from "./archive.js";
 import { SANDBOX_LIMITS, type SandboxJob, type SandboxResult, type SandboxStage } from "./types.js";
 import { deploymentSettings, type DeploymentSettings } from "../deploy/settings.js";
-import type { ProjectAnalysis } from "../railpack.js";
-import { inspectStack, detectedStack, type StackProject } from "../deploy/stacks.js";
+import { inspectStack, type StackProject } from "../deploy/project-hints.js";
+import { TransientBuildInfrastructureError } from "../domain/errors.js";
+import { buildProgressMessage, railpackProgressMessages, trackProgress } from "./progress.js";
 
-export function assertSupportedNodeRuntime(analysis: ProjectAnalysis): void {
-  const version = analysis.runtimeVersions.find((item) => item.name === "node")?.version;
-  const [major, minor, patch] = (version ?? "").split(".").map(Number);
-  const minimum = ({ 22: [23, 4], 24: [22, 1], 26: [12, 1] } as Record<number, [number, number]>)[major ?? 0];
-  if (!/^\d+\.\d+\.\d+$/.test(version ?? "") || !minimum || minor === undefined || patch === undefined || minor < minimum[0] || minor === minimum[0] && patch < minimum[1]) {
-    throw new Error("Railpack выбрал неподдерживаемый или устаревший Node.js. Обновите engines до исправленной ветки: 22.23.4+, 24.22.1+ или 26.12.1+.");
-  }
+export function isPreProjectFrontendCrash(log: string): boolean {
+  return /^#1\s/m.test(log) && /^#2\s/m.test(log)
+    && /error: failed to solve: exit code: 139\s*$/.test(log)
+    && !/^#(?:[3-9]|\d{2,})\s/m.test(log);
 }
 
-export function finalizeRailpackPlan(plan: unknown, hasTests: boolean | string, port = 8080) {
+export function finalizeRailpackPlan(plan: unknown, testCommand: false | string, port = 8080) {
   const parsed = z.object({ steps: z.array(z.object({ name: z.string(), commands: z.array(z.record(z.string(), z.unknown())).optional() }).passthrough()).max(40), deploy: z.object({}).passthrough() }).passthrough().parse(plan);
-  const install = parsed.steps.find((step) => step.name === "install");
   parsed.deploy.variables = { ...z.record(z.string(), z.string()).parse(parsed.deploy.variables ?? {}),
     PORT: String(z.number().int().min(1025).max(65535).parse(port)) };
-  for (const command of install?.commands ?? []) if (command.cmd === "npm install") command.cmd = "npm ci";
-  if (hasTests) {
+  if (testCommand) {
     let build = parsed.steps.find((step) => step.name === "build");
     if (!build) {
       const install = parsed.steps.find((step) => step.name === "install");
@@ -39,21 +35,25 @@ export function finalizeRailpackPlan(plan: unknown, hasTests: boolean | string, 
       if (!inputs.some((input) => input.step === install.name)) throw new Error("Не удалось привязать тесты к результату сборки Railpack.");
     }
     build.commands ??= [];
-    build.commands.push({ cmd: typeof hasTests === "string" ? hasTests : "npm test", customName: "run project tests" });
+    build.commands.push({ cmd: testCommand, customName: "run project tests" });
   }
   return parsed;
 }
 
 export const BUILDKIT_IMAGE = "moby/buildkit:v0.34.2-rootless@sha256:c8252268760e1baba80780d63d738ef9f260fb7c7c0973c78494cb9ddd99eda1";
 export const RAILPACK_FRONTEND = "ghcr.io/railwayapp/railpack-frontend:v0.43.0@sha256:355ef61fae6f2551103cd8b10c710cb07167dd353d561f15c69b8d7ac1c676cc";
+export function railpackRuntimeVersionEnv(settings: DeploymentSettings): Record<string, string> {
+  return Object.fromEntries(Object.entries(settings.runtimeVersions).map(([runtime, version]) => [`RAILPACK_${runtime.toUpperCase()}_VERSION`, version]));
+}
 export function buildkitCreateArgs(job: SandboxJob): string[] {
   return ["create", "--platform", "linux/amd64", "--name", `agent-buildkit-${job.id}`,
     "--label", "deploy-agent.managed=true", "--label", `deploy-agent.expires=${job.expiresAt}`,
     "--user", "1000:1000", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
     "--security-opt", "systempaths=unconfined", "--cpus", "2", "--memory", "4096m", "--memory-swap", "4096m",
-    "--tmpfs", "/home/user/.local/share/buildkit:rw,nosuid,nodev,size=6144m,uid=1000,gid=1000,mode=0700",
-    "--pids-limit", "512", "--network", "bridge", "--log-driver", "none", BUILDKIT_IMAGE,
-    "--oci-worker-snapshotter=overlayfs", "--oci-max-parallelism=2"];
+    "--device", "/dev/fuse",
+    "--tmpfs", "/home/user/.local/share/buildkit:rw,exec,nosuid,nodev,size=6144m,uid=1000,gid=1000,mode=0700",
+    "--pids-limit", "512", "--network", "bridge", "--log-driver", "local", "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false", BUILDKIT_IMAGE,
+    "--oci-worker-snapshotter=fuse-overlayfs", "--oci-max-parallelism=2", "--debug"];
 }
 
 /** One rootless BuildKit per job. No socket, host directories, credentials or shared build cache. */
@@ -65,13 +65,13 @@ export class RailpackRunner extends LocalDockerRunner {
   configure(settings: DeploymentSettings): void { this.settings = deploymentSettings(settings); }
   override async create(job: SandboxJob, signal: AbortSignal): Promise<void> {
     this.buildJob = job;
+    this.built = false; delete this.project;
     await super.create(job, signal);
   }
   override async execute(stage: SandboxStage, signal: AbortSignal): Promise<void> {
     if (stage === "analyze") return super.execute(stage, signal);
     if (stage === "dependencies") {
       const analysis = await this.analysis(signal);
-      if (detectedStack(analysis) === "node") assertSupportedNodeRuntime(analysis);
       if (!this.buildJob) throw new Error("Задание не создано.");
       this.project = await inspectStack(this.buildJob.source, analysis, this.buildJob.entrypoint);
       return;
@@ -80,24 +80,28 @@ export class RailpackRunner extends LocalDockerRunner {
     if (!job) throw new Error("Задание не создано.");
     const worker = `agent-job-${job.id}`, builder = `agent-buildkit-${job.id}`;
     const project = this.project ?? await inspectStack(job.source, await this.analysis(signal), job.entrypoint);
-    const manifest = project.stack === "node" ? JSON.parse(await readFile(path.join(job.source, "package.json"), "utf8")) : {};
-    if (this.settings.kind === "frontend" && project.stack !== "node") throw new Error("Для Python/Go выберите HTTP backend; статический frontend пока на Node.js.");
-    const frontend = this.settings.kind === "frontend" || this.settings.kind === "auto"
-      && /^vite preview(?:\s|$)/.test(manifest.scripts?.start ?? "") && (manifest.dependencies?.vite || manifest.devDependencies?.vite);
+    const frontend = this.settings.kind === "frontend";
     const args = ["exec", worker, "railpack", "prepare", "/work/app", "--plan-out", "/work/railpack-plan.json",
       "--info-out", "/work/railpack-info.json", "--hide-pretty-plan", "--error-missing-start"];
     if (frontend) args.push("--env", `RAILPACK_SPA_OUTPUT_DIR=${this.settings.staticDirectory}`);
     if (this.settings.kind === "backend" && project.stack === "node") args.push("--env", "RAILPACK_NO_SPA=1");
+    for (const [name, value] of Object.entries(railpackRuntimeVersionEnv(this.settings))) args.push("--env", `${name}=${value}`);
     if (job.entrypoint || this.settings.startCommand) args.push("--start-cmd", this.settings.startCommand ?? `node ${job.entrypoint}`);
     for (const [name, value] of Object.entries(this.settings.buildEnv)) args.push("--env", `${name}=${value}`);
-    await this.docker(args, { signal, timeoutMs: 120_000, label: "Railpack: подготовка плана" });
+    await trackProgress("Railpack готовит план сборки и запуска", () => this.docker(args, { signal, timeoutMs: 120_000, label: "Railpack: подготовка плана" }), this.progress);
     const plan = JSON.parse(await this.docker(["exec", worker, "cat", "/work/railpack-plan.json"], { signal }));
     // A project cannot provide its own frontend, imports or host entitlements. Only the trusted CLI produces the plan.
-    const finalPlan = finalizeRailpackPlan(plan, project.testCommand ?? false, this.settings.port);
+    const finalPlan = finalizeRailpackPlan(plan, this.settings.testCommand ?? project.testCommand ?? false, this.settings.port);
+    const progressMessages = railpackProgressMessages(finalPlan);
     const planFile = path.join(job.directory, "railpack-plan.json");
     await writeFile(planFile, JSON.stringify(finalPlan), { mode: 0o600 });
-    await this.docker(buildkitCreateArgs(job), { signal });
-    await this.docker(["start", builder], { signal });
+    await trackProgress("Создаём изолированный сборщик BuildKit", () => this.docker(buildkitCreateArgs(job), { signal }), this.progress);
+    try { await this.docker(["start", builder], { signal, stderrFile: path.join(job.directory, "builder-start.log") }); }
+    catch (error) {
+      await this.docker(["logs", "--tail", "150", builder], { signal, timeoutMs: 10_000,
+        stdoutFile: path.join(job.directory, "builder-stdout.log"), stderrFile: path.join(job.directory, "builder-stderr.log") }).catch(() => {});
+      throw error;
+    }
     let ready = false;
     for (let i = 0; i < 20; i++) {
       try { await this.docker(["exec", builder, "buildctl", "debug", "workers"], { signal, timeoutMs: 5000 }); ready = true; break; }
@@ -106,7 +110,7 @@ export class RailpackRunner extends LocalDockerRunner {
     if (!ready) throw new Error("Rootless BuildKit не запустился. Проверьте поддержку user namespaces в Docker.");
     await this.docker(["exec", builder, "mkdir", "-p", "/home/user/context", "/home/user/plan"], { signal });
     const archive = path.join(job.directory, "build-source.tar");
-    await packSource(job.source, archive);
+    await packSource(job.source, archive, new Set(job.executablePaths ?? []));
     await this.docker(["exec", "-i", builder, "tar", "-xf", "-", "-C", "/home/user/context"], { signal, stdinFile: archive });
     await this.docker(["exec", "-i", builder, "sh", "-c", "cat > /home/user/plan/railpack-plan.json"], { signal, stdinFile: planFile });
     const output = path.join(job.directory, "image.tar");
@@ -119,20 +123,38 @@ export class RailpackRunner extends LocalDockerRunner {
     // Public compile-time variables are delivered as BuildKit secrets, never inherited from the agent.
     for (const [name, value] of Object.entries({
       ...(frontend ? { RAILPACK_SPA_OUTPUT_DIR: this.settings.staticDirectory } : {}),
-      ...(this.settings.kind === "backend" && project.stack === "node" ? { RAILPACK_NO_SPA: "1" } : {}), ...this.settings.buildEnv })) {
+      ...(this.settings.kind === "backend" && project.stack === "node" ? { RAILPACK_NO_SPA: "1" } : {}),
+      ...railpackRuntimeVersionEnv(this.settings), ...this.settings.buildEnv })) {
       await this.docker(["exec", "-i", builder, "sh", "-c", `cat > /home/user/plan/${name}`], { signal, stdin: value });
       buildArgs.push("--secret", `id=${name},src=/home/user/plan/${name}`);
     }
-    await this.docker(buildArgs, { signal, timeoutMs: 10 * 60_000, stdoutFile: output,
-      stderrFile: path.join(job.directory, "build.log"),
-      maxBytes: SANDBOX_LIMITS.artifactBytes, label: "Сборка образа Railpack / BuildKit" });
-    await this.docker(["load", "--input", output], { signal, timeoutMs: 120_000 });
+    try {
+      let current = "BuildKit собирает образ";
+      const started = Date.now();
+      await trackProgress(current, () => this.docker(buildArgs, { signal, timeoutMs: 10 * 60_000, stdoutFile: output,
+        stderrFile: path.join(job.directory, "build.log"),
+        onStderrLine: (line) => {
+          const message = buildProgressMessage(line, progressMessages);
+          if (message && message !== current) { current = message; this.progress?.({ message, elapsedSeconds: Math.floor((Date.now() - started) / 1000) }); }
+        },
+        maxBytes: SANDBOX_LIMITS.artifactBytes, label: "Сборка образа Railpack / BuildKit" }),
+        this.progress ? (update) => this.progress!({ ...update, message: current }) : undefined);
+    } catch (error) {
+      await this.docker(["logs", "--tail", "150", builder], { signal, timeoutMs: 10_000,
+        stdoutFile: path.join(job.directory, "builder-stdout.log"), stderrFile: path.join(job.directory, "builder-stderr.log") }).catch(() => {});
+      const log = await readFile(path.join(job.directory, "build.log"), "utf8").catch(() => "");
+      if (isPreProjectFrontendCrash(log)) {
+        throw new TransientBuildInfrastructureError("Сборка образа Railpack / BuildKit: frontend завершился с кодом 139 до запуска проекта.");
+      }
+      throw error;
+    }
+    await trackProgress("Загружаем собранный образ в локальный Docker", () => this.docker(["load", "--input", output], { signal, timeoutMs: 120_000 }), this.progress);
     this.built = true;
   }
   override async collect(signal: AbortSignal): Promise<SandboxResult> {
     if (!this.buildJob || !this.built) throw new Error("Сборка Railpack не завершена.");
     return { analysis: await this.analysis(signal), context: this.buildJob.source,
-      image: `deploy-agent-local:${this.buildJob.id}`, tests: this.project?.testCommand ? "passed" : "not-provided" };
+      image: `deploy-agent-local:${this.buildJob.id}`, tests: this.settings.testCommand || this.project?.testCommand ? "passed" : "not-provided" };
   }
   override async cleanup(): Promise<void> {
     try { if (this.buildJob) await removeSandboxContainer(`agent-buildkit-${this.buildJob.id}`); }

@@ -6,6 +6,7 @@ import { rootCertificates } from "node:tls";
 import type { GigaChatConfig } from "../config.js";
 import { SafeModelError } from "../domain/errors.js";
 import { MAX_API_RESPONSE_BYTES } from "../security/boundaries.js";
+import { llmRequestSignal } from "./budget.js";
 
 const TokenSchema = z.object({ access_token: z.string().min(1), expires_at: z.number().positive() });
 const CompletionSchema = z.object({
@@ -35,7 +36,7 @@ export function createGigaChatRequester(config: GigaChatConfig) {
       const req = request(url, {
         method: "POST", rejectUnauthorized: true,
         ...(ca ? { ca } : {}),
-        signal: AbortSignal.timeout(30_000),
+        signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(llmRequestSignal() ? [llmRequestSignal()!] : [])]),
         headers: { Accept: "application/json", ...headers },
       }, (res) => {
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {

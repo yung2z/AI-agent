@@ -8,14 +8,20 @@ async function command(executable, args, outputFile) {
       env: { ...process.env, CI: '1', NODE_ENV: 'development', NODE_OPTIONS: '',
         npm_config_ignore_scripts: 'true', npm_config_registry: 'https://registry.npmjs.org/' },
       stdio: ['ignore', 'pipe', 'pipe'] });
-    let size = 0; const chunks = [];
+    let size = 0; const chunks = [], diagnosticChunks = [];
     for (const stream of [child.stdout, child.stderr]) stream.on('data', (chunk) => {
       size += chunk.length;
       if (size > 2 * 1024 * 1024) child.kill('SIGKILL');
-      else if (stream === child.stdout) chunks.push(chunk);
+      else { diagnosticChunks.push(chunk); if (stream === child.stdout) chunks.push(chunk); }
     });
     child.on('error', reject);
-    child.on('exit', (code) => code === 0 && size <= 2 * 1024 * 1024 ? resolve(Buffer.concat(chunks)) : reject(new Error('Stage failed')));
+    child.on('exit', async (code) => {
+      if (code === 0 && size <= 2 * 1024 * 1024) resolve(Buffer.concat(chunks));
+      else {
+        if (stage === 'analyze') await writeFile('/work/analysis-error.log', Buffer.concat(diagnosticChunks)).catch(() => {});
+        reject(new Error('Stage failed'));
+      }
+    });
   });
   if (outputFile) await writeFile(outputFile, data);
 }

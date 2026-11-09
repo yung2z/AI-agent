@@ -8,6 +8,7 @@ export async function resolveGitHubHead(owner: string, repo: string, signal: Abo
   });
   if (response.ok) return z.object({ sha: z.string().regex(/^[a-f0-9]{40}$/) }).parse(JSON.parse(await readLimitedBody(response))).sha;
   await response.body?.cancel();
+  if (response.status === 404) throw new Error("GitHub не нашёл публичный репозиторий. Проверьте владельца, название и доступность ссылки без авторизации.");
   if (![403, 429].includes(response.status)) throw new Error(`GitHub: HTTP ${response.status}. Проверьте публичную ссылку на корень репозитория.`);
   // Public GitHub pages do not consume the unauthenticated REST quota. Read only the
   // server-generated commit header, never a revision supplied by repository content.

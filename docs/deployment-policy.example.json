@@ -1,0 +1,9 @@
+{
+  "allowedProjectIds": ["770d47c3-e8d2-4569-8980-b1c1183210f7"],
+  "allowedRegistries": ["deploy-agent-images.cr.cloud.ru"],
+  "allowedProfiles": ["small", "standard"],
+  "maxMonthlyInfrastructureRub": 1000,
+  "maxDiagnosticAttempts": 2,
+  "maxJobMinutes": 15,
+  "maxLlmRubPerJob": 10
+}

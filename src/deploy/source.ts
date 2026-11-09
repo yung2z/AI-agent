@@ -2,54 +2,23 @@ import { createHash } from "node:crypto";
 import { constants } from "node:fs";
 import { mkdir, open, opendir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
-import { z } from "zod";
 import { extractArchive, excludedSource, safeRelativePath } from "../sandbox/archive.js";
 import { SANDBOX_LIMITS } from "../sandbox/types.js";
 import { resolveGitHubHead } from "./github.js";
 import { assertSafeProject } from "../security/project-files.js";
 
-export interface PreparedSource { directory: string; identity: string; entrypoint: string; hash: string; environmentVariables: { name: string; phase: "build" | "runtime" }[]; portHints: number[] }
-const ManifestSchema = z.object({ scripts: z.record(z.string(), z.string()).default({}),
-  dependencies: z.record(z.string(), z.string()).default({}), devDependencies: z.record(z.string(), z.string()).default({}) });
-
+export interface PreparedSource { directory: string; identity: string; entrypoint: string; hash: string; executablePaths: string[]; environmentVariables: { name: string; phase: "build" | "runtime" }[]; portHints: number[] }
 export function validateEntrypoint(entrypoint: string): string {
   const value = safeRelativePath(entrypoint.replace(/^\.\//, ""));
   if (value.startsWith("-") || !/^[a-zA-Z0-9_./-]+\.(?:js|mjs|cjs)$/.test(value) || excludedSource(value)) throw new Error("Entrypoint должен быть относительным путём к JS-файлу.");
   return value;
 }
-export function validateNodeProject(manifestValue: unknown, lockValue: unknown, entrypoint?: string) {
-  const manifest = ManifestSchema.safeParse(manifestValue);
-  if (!manifest.success) throw new Error("Недопустимый package.json для Node.js MVP.");
-  const raw = manifestValue as Record<string, unknown>;
-  if (raw.packageManager !== undefined && (typeof raw.packageManager !== "string" || !raw.packageManager.startsWith("npm@"))) throw new Error("В MVP поддерживается npm с package-lock.json.");
-  if (["workspaces", "overrides", "bundledDependencies", "bundleDependencies"].some((name) => raw[name] !== undefined)) throw new Error("Workspaces, overrides и bundled-зависимости пока не поддерживаются.");
-  const lock = z.object({ lockfileVersion: z.union([z.literal(2), z.literal(3)]),
-    packages: z.record(z.string(), z.object({ resolved: z.string().optional(), integrity: z.string().optional(),
-      link: z.boolean().optional(), hasInstallScript: z.boolean().optional(),
-    }).passthrough()) }).safeParse(lockValue);
-  if (!lock.success || !lock.data.packages[""]) throw new Error("Нужен package-lock.json версии 2 или 3.");
-  for (const [name, item] of Object.entries(lock.data.packages)) {
-    if (!name) continue;
-    if (!safeRelativePath(name).startsWith("node_modules/")) throw new Error("Недопустимый путь зависимости в lockfile.");
-    if (item.link) throw new Error("Workspace/link-зависимости пока не поддерживаются.");
-    let url: URL;
-    try { url = new URL(item.resolved ?? ""); } catch { throw new Error("Зависимость без URL npm registry не поддерживается."); }
-    if (url.origin !== "https://registry.npmjs.org" || url.username || url.password || url.search || url.hash
-      || !/^sha512-[A-Za-z0-9+/]+=*$/.test(item.integrity ?? "")) throw new Error("Разрешены только npm registry-зависимости с SHA-512 integrity.");
-  }
-  for (const version of Object.values({ ...manifest.data.dependencies, ...manifest.data.devDependencies })) {
-    if (!/^[v\d.xX*<>=~^|+ -]+$/.test(version)) throw new Error("Git, URL, alias и локальные зависимости пока не поддерживаются.");
-  }
-  const start = manifest.data.scripts.start?.match(/^node\s+([a-zA-Z0-9_./-]+\.(?:js|mjs|cjs))$/);
-  const resolvedEntry = entrypoint ?? start?.[1];
-  const dependencies = { ...manifest.data.dependencies, ...manifest.data.devDependencies };
-  const databaseDependencies = ["pg", "postgres", "@prisma/client", "prisma", "sequelize", "typeorm", "knex", "mysql", "mysql2", "mongodb", "mongoose", "redis", "ioredis", "sqlite3", "better-sqlite3"]
-    .filter((name) => Object.hasOwn(dependencies, name));
-  return { entrypoint: resolvedEntry ? validateEntrypoint(resolvedEntry) : "", hasTests: Boolean(manifest.data.scripts.test), databaseDependencies };
-}
-
-export async function prepareSource(source: string, jobDirectory: string, signal: AbortSignal, entrypoint?: string): Promise<PreparedSource> {
+export async function prepareSource(source: string, jobDirectory: string, signal: AbortSignal, entrypoint?: string, appDirectory = ".", sourcePaths?: readonly string[]): Promise<PreparedSource> {
+  if (!/^(?:\.|[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*)$/.test(appDirectory)) throw new Error("Недопустимый каталог приложения.");
+  if (entrypoint) entrypoint = validateEntrypoint(entrypoint);
+  const selected = sourcePaths ? new Set(sourcePaths.map(safeRelativePath)) : undefined;
   const destination = path.join(jobDirectory, "source");
+  const executablePaths = new Set<string>();
   await mkdir(destination, { recursive: true, mode: 0o700 });
   let root: string, identity: string;
   if (/^https?:\/\//i.test(source)) {
@@ -69,7 +38,7 @@ export async function prepareSource(source: string, jobDirectory: string, signal
       if (size > SANDBOX_LIMITS.sourceBytes) throw new Error("Архив GitHub превышает 50 МиБ.");
       await h.write(chunk);
     } } finally { await h.close(); await archive.body.cancel().catch(() => {}); }
-    await extractArchive(file, destination, { gzip: true, stripRoot: true, source: true, maxBytes: SANDBOX_LIMITS.sourceBytes });
+    await extractArchive(file, destination, { gzip: true, stripRoot: true, source: true, maxBytes: SANDBOX_LIMITS.sourceBytes, executablePaths, ...(selected ? { sourcePaths: selected } : {}) });
     root = destination;
   } else {
     root = await realpath(source);
@@ -81,6 +50,7 @@ export async function prepareSource(source: string, jobDirectory: string, signal
       for await (const item of await opendir(directory)) {
         signal.throwIfAborted();
         const name = relative ? `${relative}/${item.name}` : item.name;
+        if (selected && ![...selected].some(file => file === name || file.startsWith(`${name}/`))) continue;
         safeRelativePath(name);
         if (excludedSource(name) || name.split("/").some((part) => ["dist", "build"].includes(part))) continue;
         if (++files > 10_000) throw new Error("Слишком много файлов проекта.");
@@ -96,6 +66,7 @@ export async function prepareSource(source: string, jobDirectory: string, signal
           if (bytesRead > info.size) throw new Error("Проект изменился во время копирования.");
           total += bytesRead; if (total > SANDBOX_LIMITS.sourceBytes) throw new Error("Проект превышает 50 МиБ.");
           await writeFile(to, buffer.subarray(0, bytesRead), { flag: "wx", mode: 0o644 });
+          if ((info.mode & 0o111) || process.platform === "win32" && buffer.subarray(0, 2).toString() === "#!") executablePaths.add(name);
         } finally { await h.close(); }
       }
     }
@@ -103,21 +74,23 @@ export async function prepareSource(source: string, jobDirectory: string, signal
     identity = "local-snapshot";
   }
   await assertSafeProject(destination);
-  for (const name of ["Dockerfile", "docker-compose.yml", "compose.yaml"]) {
-    if (await stat(path.join(destination, name)).then(() => true, () => false)) throw new Error("Пользовательские Dockerfile/Compose пока не поддерживаются.");
-  }
+  // Dockerfile/Compose may coexist with a Railpack project; they are not executed.
+  const application = path.join(destination, appDirectory);
+  if (!(await stat(application)).isDirectory()) throw new Error("Каталог приложения не найден.");
+  const appPrefix = appDirectory === "." ? "" : `${appDirectory}/`;
+  const applicationExecutables = new Set([...executablePaths].filter((name) => name.startsWith(appPrefix)).map((name) => name.slice(appPrefix.length)));
   // Hash the immutable snapshot, including source files, rather than only the manifest.
-  const hash = createHash("sha256");
+  const hash = createHash("sha256").update("deploy-agent-snapshot-v2\n");
   const variables = new Map<string, "build" | "runtime">();
   const ports = new Set<number>();
   async function digest(directory: string, prefix = ""): Promise<void> {
     const names: string[] = []; for await (const item of await opendir(directory)) names.push(item.name);
     for (const name of names.sort()) {
       const p = path.join(directory, name), rel = `${prefix}${name}`;
-      if ((await stat(p)).isDirectory()) await digest(p, `${rel}/`);
+      if ((await stat(p)).isDirectory()) { hash.update(JSON.stringify(["directory", rel])).update("\n"); await digest(p, `${rel}/`); }
       else {
         const bytes = await readFile(p);
-        hash.update(rel).update("\0").update(bytes).update("\0");
+        hash.update(JSON.stringify(["file", rel, bytes.length, applicationExecutables.has(rel) ? 0o755 : 0o644])).update("\n").update(bytes);
         if (/\.(?:[cm]?[jt]sx?|vue|svelte|py|go)$/.test(name)) {
           const code = bytes.toString("utf8");
           for (const match of code.matchAll(/(?:(?:const|let|var)\s+(?:PORT|port)\s*=\s*|\.listen\(\s*|process\.env\.PORT\s*(?:\|\||\?\?)\s*)(\d{4,5})\b/g)) {
@@ -138,7 +111,7 @@ export async function prepareSource(source: string, jobDirectory: string, signal
       }
     }
   }
-  await digest(destination);
-  return { directory: destination, identity, entrypoint: entrypoint ?? "", hash: hash.digest("hex"),
+  await digest(application);
+  return { directory: application, identity, entrypoint: entrypoint ?? "", hash: hash.digest("hex"), executablePaths: [...applicationExecutables].sort(),
     environmentVariables: [...variables].slice(0, 40).map(([name, phase]) => ({ name, phase })), portHints: [...ports].slice(0, 8) };
 }

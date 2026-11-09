@@ -13,6 +13,8 @@ export interface RailpackOptions {
 }
 
 export interface ProjectAnalysis {
+  runtimeCommandCandidate?: string;
+  testCommandDetected?: boolean;
   portHints?: number[];
   environmentVariables?: { name: string; phase: "build" | "runtime" }[];
   railpackVersion: string | null;

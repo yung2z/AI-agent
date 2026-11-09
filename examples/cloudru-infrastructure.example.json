@@ -1,0 +1,29 @@
+{
+  "projectId": "00000000-0000-4000-8000-000000000001",
+  "vm": {
+    "availabilityZoneId": "00000000-0000-4000-8000-000000000002",
+    "subnetId": "00000000-0000-4000-8000-000000000003",
+    "flavorId": "00000000-0000-4000-8000-000000000004",
+    "imageId": "00000000-0000-4000-8000-000000000005",
+    "diskTypeId": "00000000-0000-4000-8000-000000000006",
+    "securityGroupIds": ["00000000-0000-4000-8000-000000000007"],
+    "diskGiB": 20,
+    "cpu": 2,
+    "memoryGiB": 4,
+    "cpuGuarantee": "100"
+  },
+  "postgres": {
+    "subnetId": "00000000-0000-4000-8000-000000000003",
+    "specificationId": "00000000-0000-4000-8000-000000000008",
+    "version": "16",
+    "dataGiB": 50,
+    "walGiB": 10,
+    "instances": 1,
+    "database": "application",
+    "cpu": 2,
+    "memoryGiB": 4,
+    "productType": "standard"
+  },
+  "maxMonthlyRub": 10000,
+  "egressReserveMiB": 10240
+}

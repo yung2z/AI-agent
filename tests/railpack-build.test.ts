@@ -1,28 +1,26 @@
 import { expect, it } from "vitest";
-import { assertSupportedNodeRuntime, buildkitCreateArgs, finalizeRailpackPlan } from "../src/sandbox/railpack-runner.js";
-import { planningInput } from "./fixtures/planning-input.js";
+import { buildkitCreateArgs, finalizeRailpackPlan, isPreProjectFrontendCrash, railpackRuntimeVersionEnv } from "../src/sandbox/railpack-runner.js";
 import { deploymentSettings } from "../src/deploy/settings.js";
-import { validateNodeProject } from "../src/deploy/source.js";
 import { containerPayload } from "../src/cloudru/deploy.js";
 
-it("preserves Railpack caches, inputs, assets and deployment while enforcing lockfile and tests", () => {
+it("distinguishes a frontend crash before project execution from project and memory failures", () => {
+  const frontend = "#1 resolve frontend\n#2 extract frontend\nerror: failed to solve: exit code: 139\n";
+  expect(isPreProjectFrontendCrash(frontend)).toBe(true);
+  expect(isPreProjectFrontendCrash(frontend.replace("139", "137"))).toBe(false);
+  expect(isPreProjectFrontendCrash(frontend.replace("error:", "#3 RUN npm test\nerror:"))).toBe(false);
+  expect(isPreProjectFrontendCrash("error: failed to solve: exit code: 139")).toBe(false);
+});
+
+it("preserves Railpack dependencies, caches, inputs, assets and deployment while adding requested tests", () => {
   const plan = { caches: { npm: { directory: "/root/.npm" } }, secrets: ["NODE_VERSION"], exclude: ["node_modules"],
     deploy: { startCommand: "caddy run", inputs: [{ step: "build" }] }, steps: [
       { name: "install", caches: ["npm"], commands: [{ cmd: "npm install" }] },
       { name: "build", assets: { config: "data" }, inputs: [{ local: true }] },
     ] };
-  const result = finalizeRailpackPlan(plan, true);
+  const result = finalizeRailpackPlan(plan, "npm test");
   expect(result).toMatchObject({ caches: plan.caches, secrets: plan.secrets, exclude: plan.exclude, deploy: plan.deploy });
-  expect(result.steps[0]!.commands).toEqual([{ cmd: "npm ci" }]);
+  expect(result.steps[0]!.commands).toEqual([{ cmd: "npm install" }]);
   expect(result.steps[1]).toMatchObject({ inputs: [{ local: true }], assets: { config: "data" }, commands: [{ cmd: "npm test" }] });
-});
-
-it("accepts Vite without a node entrypoint and packages with native install hooks", () => {
-  const result = validateNodeProject({ scripts: { build: "vite build" }, devDependencies: { vite: "8.3.6" } }, {
-    lockfileVersion: 3, packages: { "": {}, "node_modules/esbuild": { hasInstallScript: true,
-      resolved: "https://registry.npmjs.org/esbuild/-/esbuild-1.0.0.tgz", integrity: "sha512-YQ==" } },
-  });
-  expect(result.entrypoint).toBe("");
 });
 
 it("uses nonprivileged per-job BuildKit without host mounts, sockets, ports or weakened PID sandbox", () => {
@@ -34,9 +32,16 @@ it("uses nonprivileged per-job BuildKit without host mounts, sockets, ports or w
 
 it("prevents build secrets and agent configuration from entering application settings", () => {
   for (const input of [{ env: { CLOUDRU_KEY_SECRET: "secret" } }, { buildEnv: { API_TOKEN: "secret" } },
-    { buildEnv: { VITE_PRIVATE_KEY: "secret" } }, { env: { NODE_OPTIONS: "--inspect" } }, { port: 80 }, { profile: "unlimited" }]) {
+    { buildEnv: { VITE_PRIVATE_KEY: "secret" } }, { buildEnv: { RAILPACK_NODE_VERSION: "22" } },
+    { runtimeVersions: { node: "latest" } }, { runtimeVersions: { cloudru: "22" } },
+    { env: { NODE_OPTIONS: "--inspect" } }, { port: 80 }, { profile: "unlimited" }]) {
     expect(() => deploymentSettings(input)).toThrow();
   }
+});
+
+it("maps bounded runtime version choices to Railpack during plan preparation and build", () => {
+  const settings=deploymentSettings({ runtimeVersions: { node: "22", python: "3.12.4" } });
+  expect(railpackRuntimeVersionEnv(settings)).toEqual({ RAILPACK_NODE_VERSION: "22", RAILPACK_PYTHON_VERSION: "3.12.4" });
 });
 
 it("publishes the reviewed port, resource profile and runtime env, never compile-time values", () => {
@@ -54,10 +59,4 @@ it("keeps a warm instance only when explicitly requested", () => {
   const config = { registry: "test.cr.cloud.ru", projectId: job, keyId: "id", keySecret: "secret" };
   const payload = containerPayload(config, `agent-${job}`, `test.cr.cloud.ru/agent-${job}@sha256:${"a".repeat(64)}`, job, deploymentSettings({ keepWarm: true }));
   expect(payload.template.scaling).toEqual({ minInstanceCount: 1, maxInstanceCount: 1 });
-});
-
-it("accepts supported patched Railpack runtimes and rejects old runtimes before installation", () => {
-  const analysis = JSON.parse(planningInput).analysis;
-  for (const version of ["22.23.4", "24.22.1", "26.12.1"]) expect(() => assertSupportedNodeRuntime({ ...analysis, runtimeVersions: [{ name: "node", version }] })).not.toThrow();
-  for (const version of ["18.20.0", "20.19.0", "22.22.2", "24.22.0", "26.11.9"]) expect(() => assertSupportedNodeRuntime({ ...analysis, runtimeVersions: [{ name: "node", version }] })).toThrow("Node.js");
 });

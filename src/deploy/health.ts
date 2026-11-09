@@ -61,3 +61,17 @@ export async function healthy(publicUrl: string, healthPath: string, signal: Abo
     req.on("error", () => resolve(false)); req.end();
   });
 }
+
+/** VM address comes from an ownership-checked provider response, not repository content. */
+export async function healthyVm(address: string, healthPath: string, signal: AbortSignal): Promise<boolean> {
+  if (!isPublicAddress(address) || isIP(address) !== 4) throw new Error("Проверка VM требует публичный IPv4.");
+  const hostname = `${address}.sslip.io`;
+  return new Promise(resolve => {
+    const req = request({ hostname: address, servername: hostname, port: 443, path: validateHealthPath(healthPath),
+      method: "GET", headers: { Host: hostname }, rejectUnauthorized: true,
+      signal: AbortSignal.any([signal, AbortSignal.timeout(10_000)]) }, res => {
+      const ok = Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 400); res.destroy(); resolve(ok);
+    });
+    req.on("error", () => resolve(false)); req.end();
+  });
+}

@@ -1,0 +1,4 @@
+{
+  "name": "deploy-agent/php-http",
+  "require": { "php": "^8.4" }
+}

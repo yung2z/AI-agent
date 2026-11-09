@@ -2,12 +2,14 @@ import { opendir, readFile, stat } from "node:fs/promises";
 import path from "node:path";
 import { z } from "zod";
 import type { ProjectAnalysis } from "../railpack.js";
-import { validateEntrypoint, validateNodeProject } from "./source.js";
+import { validateEntrypoint } from "./source.js";
+import { runtimeCommandAfterBuild } from "./runtime-command.js";
 
-export type Stack = "node" | "python" | "go";
+// Optional metadata and test hints, never an admission policy or build provider.
+export type Stack = string;
 export interface StackProject {
   stack: Stack; detectedFrameworks: string[]; databaseHints: string[]; availableScripts: string[];
-  testCommand?: string; entrypoint?: string;
+  testCommand?: string; entrypoint?: string; runtimeCommandCandidate?: string;
 }
 async function text(root: string, name: string): Promise<string | undefined> {
   try {
@@ -32,26 +34,31 @@ export function detectedStack(analysis: Pick<ProjectAnalysis, "providers">): Sta
   if (analysis.providers.includes("python")) return "python";
   if (analysis.providers.some((name) => ["go", "golang"].includes(name))) return "go";
   if (analysis.providers.includes("node")) return "node";
-  return undefined;
+  return analysis.providers[0];
 }
 export async function inspectStack(root: string, analysis: Pick<ProjectAnalysis, "providers" | "packageManager">, entrypoint = ""): Promise<StackProject> {
+  try { return await inspectMetadata(root, analysis, entrypoint); }
+  catch { return { stack: detectedStack(analysis) ?? "unknown", detectedFrameworks: [], databaseHints: [], availableScripts: [] }; }
+}
+async function inspectMetadata(root: string, analysis: Pick<ProjectAnalysis, "providers" | "packageManager">, entrypoint = ""): Promise<StackProject> {
   const stack = detectedStack(analysis);
-  if (!stack) throw new Error("Railpack обнаружил стек без проверенного адаптера. Сейчас проверяются Node.js, Python и Go; остальные провайдеры пока доступны только для анализа.");
+  // Optional hints only. Railpack, not this metadata extractor, admits a project.
+  if (!stack || !["node", "python", "go"].includes(stack)) return { stack: stack ?? "unknown", detectedFrameworks: [], databaseHints: [], availableScripts: [] };
   if (stack === "node") {
     const raw = JSON.parse(await text(root, "package.json") ?? "null");
     const manifest = z.object({ scripts: z.record(z.string(), z.string()).default({}),
       dependencies: z.record(z.string(), z.string()).default({}), devDependencies: z.record(z.string(), z.string()).default({}) })
       .parse(raw);
     const deps = { ...manifest.dependencies, ...manifest.devDependencies };
-    const lock = await text(root, "package-lock.json");
-    if (lock && analysis.packageManager === "npm") validateNodeProject(raw, JSON.parse(lock), entrypoint || undefined);
     if (entrypoint) validateEntrypoint(entrypoint);
     const manager = analysis.packageManager;
+    let runtimeCommandCandidate = runtimeCommandAfterBuild(manifest.scripts.start ?? "");
+    if (runtimeCommandCandidate && !(await stat(path.join(root, runtimeCommandCandidate.slice(5))).catch(() => undefined))?.isFile()) runtimeCommandCandidate = undefined;
     const testCommand = manifest.scripts.test ? ({ npm: "npm test", pnpm: "pnpm test", yarn: "yarn test", bun: "bun run test" } as Record<string, string>)[manager ?? "npm"] : undefined;
     return { stack, detectedFrameworks: ["express", "fastify", "koa", "@nestjs/core", "next", "react", "vite", "vue", "@angular/core", "astro", "svelte", "sveltekit"].filter((name) => Object.hasOwn(deps, name)),
       databaseHints: ["pg", "postgres", "@prisma/client", "prisma", "sequelize", "typeorm", "knex", "mysql", "mysql2", "mongodb", "mongoose", "redis", "ioredis", "sqlite3", "better-sqlite3"].filter((name) => Object.hasOwn(deps, name)),
       availableScripts: ["build", "start", "migrate"].filter((name) => Object.hasOwn(manifest.scripts, name)),
-      ...(testCommand ? { testCommand } : {}), ...(entrypoint ? { entrypoint } : {}) };
+      ...(testCommand ? { testCommand } : {}), ...(entrypoint ? { entrypoint } : {}), ...(runtimeCommandCandidate ? { runtimeCommandCandidate } : {}) };
   }
   if (entrypoint) throw new Error("--entrypoint предназначен для Node.js; для другого языка используйте --start-command.");
   if (stack === "python") {

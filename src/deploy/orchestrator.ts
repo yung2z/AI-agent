@@ -1,4 +1,4 @@
-import { randomUUID } from "node:crypto";
+import { randomUUID, createHash } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
@@ -9,28 +9,53 @@ import { SANDBOX_LIMITS, type SandboxJob, type SandboxRunner } from "../sandbox/
 import { runProcess } from "../sandbox/process.js";
 import { CloudruPublisher, type CloudPublisher } from "../cloudru/deploy.js";
 import { loadCloudruConfig, type CloudruConfig } from "../cloudru/config.js";
-import { removeRegistryArtifact } from "../cloudru/registry.js";
+import { removeRegistryArtifact, publishDockerImage } from "../cloudru/registry.js";
+import { cleanupManagedKubernetes, expiredManagedKubernetesTest } from "./kubernetes-cloud.js";
 import { healthy, validateHealthPath } from "./health.js";
 import { prepareSource } from "./source.js";
-import { inspectStack } from "./stacks.js";
 import { acquireDeployLock, cleanupExpiredContainers, cleanupWorkspace, JOBS_ROOT, loadJobs, saveJob, type DeploymentJob } from "./jobs.js";
 import { preliminaryInfrastructure } from "../railpack.js";
 import type { ProjectAnalysis } from "../railpack.js";
-import { DeploymentCancelledError } from "../domain/errors.js";
+import { DeploymentCancelledError, TransientBuildInfrastructureError } from "../domain/errors.js";
+import { fetchPriceCatalog, assertCurrentCatalog, priceScheduleKey, type PriceCatalog } from "../cloudru/pricing.js";
+import { estimateDeployment, type DeploymentEstimate } from "./cost.js";
+import { authorizeDeployment, loadDeploymentPolicy, loadExecutionLimits, type DeploymentPolicy } from "../security/deployment-policy.js";
+import { diagnosticEvidence, applyRepair, type DiagnosticEvidence, type RepairSettings } from "./diagnostics.js";
+import type { SandboxResult } from "../sandbox/types.js";
+import { withLlmBudget, type LlmRequestBudget } from "../llm/budget.js";
+import { parseRuntimeStats, type RuntimeObservation } from "./observations.js";
+import { trackProgress, type ProgressHandler } from "../sandbox/progress.js";
+import { assertUserBudget, monthlyBudget } from "./user-budget.js";
+import { projectIdentity, recordEvent, saveProjectSnapshot } from "./project-history.js";
+import { withTestPostgres } from "../sandbox/postgres-check.js";
+import { deployManagedApplication, type ManagedReview } from "./managed-deployment.js";
+import { createApplicationPlan, inspectDependencyEvidence, type DependencyEvidence } from "./application-plan.js";
+import type { DeploymentPlan } from "../domain/deployment-plan.js";
+import { startApplicationPreview } from "./local-preview.js";
+import { cleanupLocalCompose } from "./compose-local.js";
+import { stopLocalKubernetes } from "./kubernetes-local.js";
 
 export interface DeploymentReview {
   jobId: string; projectId: string; registry: string; image: string; service: string;
   resources: { cpu: string; memory: string; minInstances: number; maxInstances: number }; snapshotHash: string; sourceIdentity: string;
   port: number; environmentNames: string[]; buildEnvironmentNames: string[];
+  estimate: DeploymentEstimate; planDigest: string;
+  monthlyBudgetRub?: number;
 }
 export interface DeployOptions {
+  approveManaged?: (review: ManagedReview, signal: AbortSignal) => Promise<boolean>;
+  monthlyBudgetRub?: number;
   settings?: Partial<DeploymentSettings>;
-  configure?: (analysis: ProjectAnalysis, defaults: DeploymentSettings, signal: AbortSignal) => Promise<DeploymentSettings>;
-  entrypoint?: string; healthPath?: string; buildOnly?: boolean; analyzeOnly?: boolean;
+  configure?: (analysis: ProjectAnalysis, defaults: DeploymentSettings, signal: AbortSignal, plan?: DeploymentPlan, evidence?: DependencyEvidence) => Promise<DeploymentSettings>;
+  entrypoint?: string; healthPath?: string; buildOnly?: boolean; analyzeOnly?: boolean; localPreview?: boolean;
   signal?: AbortSignal; approve?: (review: DeploymentReview, signal: AbortSignal) => Promise<boolean>;
   onStep?: (step: string) => void;
+  onProgress?: ProgressHandler;
+  diagnose?: (evidence: DiagnosticEvidence, settings: DeploymentSettings, signal: AbortSignal) => Promise<RepairSettings | undefined>;
+  reviewRuntime?: (observation: RuntimeObservation, analysis: ProjectAnalysis, settings: DeploymentSettings, signal: AbortSignal) => Promise<DeploymentSettings["profile"]>;
 }
 export interface DeployDependencies {
+  startPreview?: typeof startApplicationPreview;
   runner?: SandboxRunner; publisher?: CloudPublisher;
   config?: CloudruConfig; publishImage?: typeof publishDockerImage;
   localHealth?: typeof localHealth; cloudHealth?: typeof healthy;
@@ -38,37 +63,26 @@ export interface DeployDependencies {
   jobsRoot?: string;
   removeImage?: typeof removeRegistryArtifact;
   cleanupJobContainers?: (id: string) => Promise<void>;
+  pricing?: (signal: AbortSignal) => Promise<PriceCatalog>;
+  policy?: DeploymentPolicy;
 }
 
-export async function publishDockerImage(image: string, target: string, config: CloudruConfig, directory: string, signal: AbortSignal): Promise<string> {
-  const dockerConfig = path.join(directory, "docker-auth");
-  await mkdir(dockerConfig, { mode: 0o700 });
-  await writeFile(path.join(dockerConfig, "config.json"), "{}", { mode: 0o600 });
-  const command = (args: string[], stdin?: string) => runProcess("docker", ["--config", dockerConfig, ...args], {
-    signal, timeoutMs: 5 * 60_000, label: "Публикация образа", ...(stdin ? { stdin } : {}),
-  });
-  try {
-    await command(["login", config.registry, "--username", config.keyId, "--password-stdin"], `${config.keySecret}\n`);
-    await command(["tag", image, target]);
-    await command(["push", target]);
-    const digests: unknown = JSON.parse(await command(["image", "inspect", "--format", "{{json .RepoDigests}}", target]));
-    const repository = target.slice(0, target.lastIndexOf(":"));
-    const digest = Array.isArray(digests) && digests.find((entry: unknown) => typeof entry === "string"
-      && entry.startsWith(`${repository}@sha256:`) && /@sha256:[a-f0-9]{64}$/.test(entry));
-    if (typeof digest !== "string") throw new Error("Не удалось подтвердить digest опубликованного образа.");
-    return digest;
-  } finally { await rm(dockerConfig, { recursive: true, force: true }); }
-}
+export { publishDockerImage } from "../cloudru/registry.js";
 
-async function localHealth(image: string, sandbox: SandboxJob, healthPath: string, signal: AbortSignal, settings = deploymentSettings()): Promise<void> {
+export async function localHealth(image: string, sandbox: SandboxJob, healthPath: string, signal: AbortSignal, settings = deploymentSettings(), databaseNetwork?: string): Promise<RuntimeObservation | void> {
+  if (settings.database && !databaseNetwork) return withTestPostgres(image, sandbox, settings, signal,
+    (testSettings, network) => localHealth(image, sandbox, healthPath, signal, testSettings, network));
+  if (databaseNetwork && databaseNetwork !== `agent-dbnet-${sandbox.id}`) throw new Error("Недопустимая сеть проверки БД.");
   const name = `agent-check-${sandbox.id}`;
   const args = workerCreateArgs(sandbox);
   args[args.indexOf(`agent-job-${sandbox.id}`)] = name;
-  args[args.indexOf("bridge")] = "none";
+  args[args.indexOf("bridge")] = databaseNetwork ?? "none";
   args[args.indexOf("--cpus") + 1] = RESOURCE_PROFILES[settings.profile].cpu;
   args[args.indexOf("--memory") + 1] = settings.profile === "small" ? "512m" : "2048m";
   args[args.indexOf("--memory-swap") + 1] = args[args.indexOf("--memory") + 1]!;
   args[args.length - 1] = image;
+  args[args.indexOf("--log-driver") + 1] = "local";
+  args.splice(args.length - 1, 0, "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false");
   args.splice(args.length - 1, 0, "--env", `PORT=${settings.port}`, "--env", "NODE_ENV=production");
   const envFile = path.join(sandbox.directory, "runtime.env");
   if (Object.keys(settings.env).length) {
@@ -79,34 +93,59 @@ async function localHealth(image: string, sandbox: SandboxJob, healthPath: strin
   const command = (argv: string[]) => runProcess("docker", argv, { signal, timeoutMs: 30_000, label: "Локальная проверка приложения" });
   try {
     await command(args); await command(["start", name]);
+    const startupDeadline = Date.now() + 90_000;
     const code = `const r=require('http').get({host:'127.0.0.1',port:${settings.port},path:${JSON.stringify(healthPath)}},s=>{s.destroy();process.exit(s.statusCode>=200&&s.statusCode<400?0:1)});r.setTimeout(2000,()=>{r.destroy();process.exit(1)});r.on('error',()=>process.exit(1));`;
-    for (let attempt = 0; attempt < 10; attempt++) {
+    for (let attempt = 0; attempt < 60 && Date.now() < startupDeadline; attempt++) {
       try { await command(["run", "--rm", "--name", `agent-probe-${sandbox.id}`, "--label", "deploy-agent.managed=true", "--label", `deploy-agent.expires=${sandbox.expiresAt}`,
         "--network", `container:${name}`, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1000:1000",
-        "--memory", "128m", "--pids-limit", "32", "--entrypoint", "node", WORKER_IMAGE, "-e", code]); return; }
-      catch { signal.throwIfAborted(); await delay(1000, undefined, { signal }); }
+        "--memory", "128m", "--pids-limit", "32", "--entrypoint", "node", WORKER_IMAGE, "-e", code]);
+        try { return parseRuntimeStats(JSON.parse(await command(["stats", "--no-stream", "--format", "{{json .}}", name]))); }
+        catch { signal.throwIfAborted(); return parseRuntimeStats({}); }
+      }
+      catch {
+        signal.throwIfAborted();
+        const running = await command(["inspect", "--format", "{{.State.Running}}", name]);
+        if (running === "false") break;
+        await delay(1000, undefined, { signal });
+      }
     }
     throw new Error(`Приложение не прошло локальный health check на порту ${settings.port}. Проверьте запуск, переменные и привязку к 0.0.0.0.`);
+  } catch (error) {
+    try {
+      const state = JSON.parse(await command(["inspect", "--format", "{{json .State}}", name]));
+      await writeFile(path.join(sandbox.directory, "runtime-state.json"), JSON.stringify({
+        containerStatus: state.Status, exitCode: state.ExitCode, oomKilled: state.OOMKilled,
+      }), { mode: 0o600 });
+    } catch { /* Failure to inspect is not evidence of an application exit. */ }
+    await runProcess("docker", ["logs", "--tail", "100", name], { signal, timeoutMs: 10_000, label: "Диагностика запуска",
+      stdoutFile: path.join(sandbox.directory, "runtime-stdout.log"), stderrFile: path.join(sandbox.directory, "runtime-stderr.log") }).catch(() => {});
+    throw error;
   } finally { await removeSandboxContainer(`agent-probe-${sandbox.id}`); await removeSandboxContainer(name); await rm(envFile, { force: true }); }
 }
 
 export async function deployProject(source: string, options: DeployOptions = {}, deps: DeployDependencies = {}) {
+  const userBudget = options.monthlyBudgetRub === undefined ? undefined : monthlyBudget(options.monthlyBudgetRub);
+  const executionLimits = deps.policy ?? await loadExecutionLimits();
+  const llmBudget: LlmRequestBudget = { maxRequests: 3 + executionLimits.maxDiagnosticAttempts, requests: 0, inputBytes: 0, maxKopecks: executionLimits.maxLlmRubPerJob * 100 };
+  if ("llmTariff" in executionLimits && executionLimits.llmTariff) llmBudget.ownerTariff = executionLimits.llmTariff;
   let settings = deploymentSettings({ ...options.settings, ...(options.healthPath ? { healthPath: options.healthPath } : {}) });
   let healthPath = validateHealthPath(options.healthPath ?? settings.healthPath);
   const jobsRoot = deps.jobsRoot ?? JOBS_ROOT;
   const release = await acquireDeployLock(jobsRoot);
   const id = randomUUID(), directory = path.join(jobsRoot, id);
   const controller = new AbortController();
-  const signal = AbortSignal.any([controller.signal, options.signal ?? new AbortController().signal, AbortSignal.timeout(SANDBOX_LIMITS.deadlineMs)]);
+  const deadlineMs = executionLimits.maxJobMinutes * 60_000;
+  const signal = AbortSignal.any([controller.signal, options.signal ?? new AbortController().signal, AbortSignal.timeout(deadlineMs)]);
+  llmBudget.signal = signal;
   const onInterrupt = () => controller.abort();
   process.once("SIGINT", onInterrupt); process.once("SIGTERM", onInterrupt);
-  const runner = deps.runner ?? new RailpackRunner();
+  const runner = deps.runner ?? new RailpackRunner(options.onProgress);
   let publisher = deps.publisher;
-  let job: DeploymentJob = { id, status: "preparing", createdAt: Date.now(), expiresAt: Date.now() + SANDBOX_LIMITS.deadlineMs, createAttempted: false, deployed: false, publishAttempted: false };
+  let job: DeploymentJob = { id, status: "preparing", createdAt: Date.now(), expiresAt: Date.now() + deadlineMs, createAttempted: false, deployed: false, publishAttempted: false };
   let cloudConfig: CloudruConfig | undefined = deps.config;
   let workerCreated = false;
   let complete = false;
-  const step = async (status: DeploymentJob["status"]) => { job.status = status; await saveJob(directory, job); options.onStep?.(status); };
+  const step = async (status: DeploymentJob["status"]) => { job.status = status; await saveJob(directory, job); await recordEvent(directory, status); options.onStep?.(status); };
   try {
     await mkdir(directory, { mode: 0o700 }); await saveJob(directory, job);
     options.onStep?.("preparing");
@@ -140,55 +179,169 @@ export async function deployProject(source: string, options: DeployOptions = {},
       previous.job.status = "cancelled"; await saveJob(previous.directory, previous.job);
       await cleanupWorkspace(previous.directory, previous.job.id, jobsRoot);
     }
-    const prepared = await prepareSource(source, directory, signal, options.entrypoint);
+    const prepared = await trackProgress("Скачиваем и проверяем снимок исходников", () => prepareSource(source, directory, signal, options.entrypoint, settings.appDirectory), options.onProgress);
     job.sourceIdentity = prepared.identity; job.snapshotHash = prepared.hash;
-    const sandbox = { id, directory, source: prepared.directory, entrypoint: prepared.entrypoint, expiresAt: job.expiresAt };
+    Object.assign(job, projectIdentity(source), userBudget === undefined ? {} : { monthlyBudgetRub: userBudget });
+    await saveJob(directory, job);
+    const sandbox = { id, directory, source: prepared.directory, entrypoint: prepared.entrypoint, expiresAt: job.expiresAt, executablePaths: prepared.executablePaths };
     workerCreated = true;
     await runner.create(sandbox, signal);
-    await step("analyzing"); await runner.execute("analyze", signal);
-    if (options.analyzeOnly) {
-      const analysis = { ...await runner.analysis(signal), environmentVariables: prepared.environmentVariables, portHints: prepared.portHints };
-      await step("completed"); complete = true;
-      return { mode: "inspect", jobId: id, analysis, infrastructure: preliminaryInfrastructure(analysis) };
+    let diagnosesUsed = 0;
+    const unknownAnalysis: ProjectAnalysis = { railpackVersion: null, providers: [], packageManager: null, runtime: null,
+      isStaticFrontend: null, hasStartCommand: false, buildSteps: [], runtimeVersions: [], detectedFrameworks: [], databaseHints: [], availableScripts: [], limitations: [] };
+    async function repairFailure(stage: DiagnosticEvidence["stage"], facts: ProjectAnalysis, error: unknown) {
+      signal.throwIfAborted();
+      const recordedEvidence = await diagnosticEvidence(directory, stage, diagnosesUsed + 1, facts, settings, error).catch(() => undefined);
+      if (recordedEvidence) await writeFile(path.join(directory, "last-failure.json"), JSON.stringify(recordedEvidence, null, 2), { mode: 0o600 }).catch(() => {});
+      const transient = error instanceof TransientBuildInfrastructureError;
+      if ((!options.diagnose && !transient) || diagnosesUsed >= executionLimits.maxDiagnosticAttempts) {
+        if (!options.diagnose && recordedEvidence?.execution?.startupBuildDetected && recordedEvidence.execution.runtimeCommandCandidate) {
+          throw new Error(`Команда запуска повторяет сборку уже собранного приложения. Укажите --start-command "${recordedEvidence.execution.runtimeCommandCandidate}" или подтвердите запуск готового сервера в интерактивном режиме.`);
+        }
+        throw error;
+      }
+      await runner.cleanup();
+      diagnosesUsed++;
+      await recordEvent(directory, `diagnosing-${stage}`);
+      if (transient) options.onStep?.("retrying-infrastructure");
+      else {
+        const evidence = await diagnosticEvidence(directory, stage, diagnosesUsed, facts, settings, error);
+        const repair = await abortable(withLlmBudget(llmBudget, () => options.diagnose!(evidence, structuredClone(settings), signal)), signal);
+        if (!repair) throw error;
+        settings = applyRepair(settings, repair);
+        await saveProjectSnapshot(directory, prepared.directory, facts, settings, userBudget);
+      }
+      for (const name of ["snapshot.tar", "build-source.tar", "railpack-plan.json", "image.tar", "runtime-stdout.log", "runtime-stderr.log", "runtime-state.json", "builder-stdout.log", "builder-stderr.log", "analyze.log"]) await rm(path.join(directory, name), { force: true });
+      await runner.create(sandbox, signal);
     }
-    const analysis = { ...await runner.analysis(signal), environmentVariables: prepared.environmentVariables, portHints: prepared.portHints };
-    const project = await inspectStack(prepared.directory, analysis, options.entrypoint);
-    if (project.databaseHints.length) throw new Error("В проекте найдены зависимости базы данных. Автоматическое подключение внешних сервисов пока не поддерживается этим HTTP MVP.");
-    if (options.configure) settings = deploymentSettings(await abortable(options.configure(analysis, settings, signal), signal));
+    async function analyzeSnapshot(): Promise<ProjectAnalysis> {
+      while (true) {
+        try {
+          await step("analyzing"); await trackProgress("Railpack определяет среду и команды проекта", () => runner.execute("analyze", signal), options.onProgress);
+          return { ...await runner.analysis(signal), environmentVariables: prepared.environmentVariables, portHints: prepared.portHints };
+        } catch (error) { await repairFailure("analysis", unknownAnalysis, error); }
+      }
+    }
+    let analysis = await analyzeSnapshot();
+    const dependencyEvidence = await inspectDependencyEvidence(prepared.directory);
+    const applicationPlan = createApplicationPlan(analysis, dependencyEvidence);
+    await saveProjectSnapshot(directory, prepared.directory, analysis, settings, userBudget, applicationPlan, dependencyEvidence);
+    if (options.analyzeOnly) {
+      await step("completed"); complete = true;
+      return { mode: "inspect", jobId: id, analysis, applicationPlan, dependencyEvidence, infrastructure: preliminaryInfrastructure(analysis) };
+    }
+    const analyzedDirectory = settings.appDirectory;
+    if (options.configure) settings = deploymentSettings(await abortable(withLlmBudget(llmBudget, () => options.configure!(analysis, settings, signal, applicationPlan, dependencyEvidence)), signal));
+    if (settings.appDirectory !== analyzedDirectory) throw new Error("Для изменения каталога приложения нужен новый анализ.");
+    await saveProjectSnapshot(directory, prepared.directory, analysis, settings, userBudget, applicationPlan, dependencyEvidence);
     healthPath = validateHealthPath(settings.healthPath);
-    runner.configure?.(settings);
-    await step("dependencies"); await runner.execute("dependencies", signal);
-    await step("building"); await runner.execute("build-test", signal);
-    const result = await runner.collect(signal);
-    job.image = result.image;
-    await (deps.localHealth ?? localHealth)(result.image, sandbox, healthPath, signal, settings);
+    let result: SandboxResult | undefined;
+    let observation: RuntimeObservation | void = undefined;
+    for (let attempt = 0; attempt <= executionLimits.maxDiagnosticAttempts; attempt++) {
+      let stage: "build" | "health" = "build";
+      try {
+        runner.configure?.(settings);
+        await step("dependencies"); await runner.execute("dependencies", signal);
+        await step("building"); await runner.execute("build-test", signal);
+        result = await runner.collect(signal);
+        job.image = result.image; stage = "health";
+        options.onStep?.("checking-local");
+        await recordEvent(directory, "checking-local");
+        observation = await trackProgress(`Проверяем запуск приложения и HTTP на порту ${settings.port}`, () => (deps.localHealth ?? localHealth)(result!.image, sandbox, healthPath, signal, settings), options.onProgress);
+        break;
+      } catch (error) {
+        await repairFailure(stage, analysis, error);
+        analysis = await analyzeSnapshot();
+      }
+    }
+    if (!result) throw new Error("Сборка не завершилась после разрешённых попыток.");
+    if (observation && options.reviewRuntime) {
+      const profile = await abortable(withLlmBudget(llmBudget, () => options.reviewRuntime!(observation!, analysis, structuredClone(settings), signal)), signal);
+      const revised = deploymentSettings({ ...settings, profile });
+      if (revised.profile !== settings.profile) {
+        settings = revised;
+        await saveProjectSnapshot(directory, prepared.directory, analysis, settings, userBudget);
+        observation = await (deps.localHealth ?? localHealth)(result.image, sandbox, healthPath, signal, settings);
+      }
+    }
     if (options.buildOnly) {
       await step("built"); complete = true;
-      return { mode: "build", jobId: id, image: result.image, tests: result.tests, analysis: result.analysis };
+      return { mode: "build", jobId: id, image: result.image, tests: result.tests, analysis: result.analysis, runtimeVersionOverrides:settings.runtimeVersions, observation };
+    }
+    if (options.localPreview) {
+      job.deploymentTarget = "local-compose";
+      job.createAttempted = true;
+      await step("starting");
+      const url = await (deps.startPreview ?? startApplicationPreview)(sandbox, result.image, settings, signal,
+        (message) => options.onProgress?.({ message, elapsedSeconds: 0 }));
+      job.url = url; job.deployed = true;
+      await step("completed"); complete = true;
+      return { mode: "deploy", jobId: id, status: "completed", url, image: result.image, tests: result.tests, preview: true };
     }
     const config = deps.config ?? loadCloudruConfig();
     cloudConfig = config;
+    if (settings.database) {
+      job.deploymentTarget='vm';
+      job.projectId=config.projectId;job.registry=config.registry;
+      await writeFile(path.join(directory,'managed-resume.json'),JSON.stringify({
+        settings:{...settings,env:{},buildEnv:{}},runtimeVariableNames:Object.keys(settings.env),snapshotHash:prepared.hash,
+      },null,2),{mode:0o600});
+      await step("awaiting-approval");
+      const managed=await deployManagedApplication({jobId:id,directory,config,settings,image:result.image,snapshotHash:prepared.hash,signal,
+        ...(userBudget===undefined?{}:{monthlyBudgetRub:userBudget}),
+        approve:options.approveManaged??(async()=>false),
+        publish:async(target)=>{
+          job.publishAttempted=true;
+          await step("publishing");
+          const digest=await (deps.publishImage??publishDockerImage)(result!.image,target,config,directory,signal);
+          job.image=digest;await saveJob(directory,job);return digest;
+        },beforeCreate:async()=>{job.createAttempted=true;await saveJob(directory,job);},onStep:message=>options.onStep?.(message)});
+      if(managed.status==='cancelled'){await step('cancelled');return {mode:'deploy',jobId:id,status:'cancelled',image:result.image};}
+      job.url=managed.url;job.deployed=true;
+      await writeFile(path.join(directory,'managed-report.json'),JSON.stringify(managed,null,2),{mode:0o600});
+      await step('completed');complete=true;
+      return {mode:'deploy',jobId:id,status:'completed',url:managed.url,image:managed.image,tests:result.tests,managedReport:managed};
+    }
+    const policy = deps.policy ?? await loadDeploymentPolicy(config);
+    const catalog = await (deps.pricing ?? fetchPriceCatalog)(signal);
+    const llmUsage = { requests: llmBudget.authorizedRequests ?? 0, reservedKopecks: llmBudget.reservedKopecks ?? 0, tariff: llmBudget.tariff ?? null };
+    const estimate = estimateDeployment(settings, catalog, SANDBOX_LIMITS.artifactBytes, Date.now(), llmUsage);
+    assertUserBudget(estimate, userBudget);
+    const authorizationDigest = authorizeDeployment(policy, config, settings, estimate, catalog, llmUsage);
+    const planDigest = createHash("sha256").update(JSON.stringify({ authorizationDigest, userBudget, snapshotHash: prepared.hash, source: prepared.identity, jobId: id, image: result.image, healthPath })).digest("hex");
+    job.planDigest = planDigest; job.monthlyInfrastructureKopecks = estimate.scenarios.continuous.totalKopecks;
+    await writeFile(path.join(directory, "estimate.json"), JSON.stringify(estimate, null, 2), { mode: 0o600 });
     job.projectId = config.projectId; job.registry = config.registry; job.service = `agent-${id}`;
     const target = `${config.registry}/agent-${id}:snapshot`;
     await step("awaiting-approval");
-    const approved = await abortable(options.approve?.({ jobId: id, projectId: config.projectId, registry: config.registry,
+    const approved = await abortable(options.approve?.(structuredClone({ jobId: id, projectId: config.projectId, registry: config.registry,
       image: target, service: job.service, resources: { ...RESOURCE_PROFILES[settings.profile], minInstances: settings.keepWarm ? 1 : 0 }, snapshotHash: prepared.hash, sourceIdentity: prepared.identity,
-      port: settings.port, environmentNames: Object.keys(settings.env), buildEnvironmentNames: Object.keys(settings.buildEnv) }, signal) ?? Promise.resolve(false), signal);
+      port: settings.port, environmentNames: Object.keys(settings.env), buildEnvironmentNames: Object.keys(settings.buildEnv), estimate, planDigest, ...(userBudget === undefined ? {} : { monthlyBudgetRub: userBudget }) }), signal) ?? Promise.resolve(false), signal);
     if (!approved) { await step("cancelled"); return { mode: "deploy", jobId: id, status: "cancelled", image: result.image }; }
     signal.throwIfAborted();
+    assertCurrentCatalog(catalog);
+    assertUserBudget(estimate, userBudget);
+    if (priceScheduleKey(await (deps.pricing ?? fetchPriceCatalog)(signal)) !== priceScheduleKey(catalog)) throw new Error("Тарифы изменились после подтверждения. Нужна новая смета и подтверждение.");
+    const currentPolicy = deps.policy ?? await loadDeploymentPolicy(config);
+    if (authorizeDeployment(currentPolicy, config, settings, estimate, catalog, llmUsage) !== authorizationDigest) throw new Error("План или политика изменились после подтверждения. Нужно новое подтверждение.");
     job.publishAttempted = true; await step("publishing");
-    const digest = await (deps.publishImage ?? publishDockerImage)(result.image, target, config, directory, signal);
+    const digest = await trackProgress("Загружаем проверенный образ в Artifact Registry", () => (deps.publishImage ?? publishDockerImage)(result!.image, target, config, directory, signal), options.onProgress);
     publisher ??= new CloudruPublisher(config);
     job.createAttempted = true;
     await step("starting"); // Record intent before the POST so interrupted creation can be reconciled.
-    await publisher.create(job.service, digest, id, signal, settings);
+    await trackProgress("Cloud.ru создаёт Container Service", () => publisher!.create(job.service!, digest, id, signal, settings), options.onProgress);
     const healthDeadline = Date.now() + 180_000;
     while (Date.now() < healthDeadline) {
       signal.throwIfAborted();
       const url = await publisher.publicUrl(job.service, id, signal);
       if (url && await (deps.cloudHealth ?? healthy)(url, healthPath, signal)) {
+        const report = { jobId: id, url, image: digest, sourceIdentity: prepared.identity, snapshotHash: prepared.hash,
+          planDigest, resources: { ...RESOURCE_PROFILES[settings.profile], minInstances: settings.keepWarm ? 1 : 0 },
+          port: settings.port, healthPath, checks: { localHttp: "passed", publicHttps: "passed", tests: result.tests },
+          estimate, observation: observation ?? null, cleanup: `npm run dev -- deploy-cleanup ${id}` };
+        await writeFile(path.join(directory, "report.json"), JSON.stringify(report, null, 2), { mode: 0o600 });
         job.url = url; job.deployed = true; await step("completed"); complete = true;
-        return { mode: "deploy", jobId: id, status: "completed", url, image: digest, tests: result.tests };
+        return { mode: "deploy", jobId: id, status: "completed", url, image: digest, tests: result.tests, report };
       }
       await delay(3000, undefined, { signal });
     }
@@ -204,6 +357,7 @@ export async function deployProject(source: string, options: DeployOptions = {},
     if (deps.config?.keySecret) message = message.split(deps.config.keySecret).join("[REDACTED]");
     for (const value of Object.values(settings.env)) if (value.length >= 4) message = message.split(value).join("[REDACTED]");
     job.error = message.replace(/[\x00-\x1f\x7f-\x9f\u202a-\u202e\u2066-\u2069]/g, " ").slice(0, 500);
+    await recordEvent(directory, job.status).catch(() => {});
     await saveJob(directory, job).catch(() => {});
     throw new Error(`Задание ${id}: ${job.error}`);
   } finally {
@@ -214,7 +368,7 @@ export async function deployProject(source: string, options: DeployOptions = {},
       try { await publisher.removeOwned(job.service, id); job.createAttempted = false; }
       catch { failures.push("облачный сервис"); }
     }
-    if (!complete && !job.createAttempted && job.publishAttempted && cloudConfig) {
+    if (!complete && job.deploymentTarget!=='vm' && !job.createAttempted && job.publishAttempted && cloudConfig) {
       try { await (deps.removeImage ?? removeRegistryArtifact)(cloudConfig, id); job.publishAttempted = false; }
       catch { failures.push("образ Artifact Registry"); }
     }
@@ -227,13 +381,27 @@ export async function deployProject(source: string, options: DeployOptions = {},
   }
 }
 
-export async function cleanupDeployments(jobId?: string): Promise<{ cleaned: string[] }> {
+export async function cleanupDeployments(jobId?: string, purgeData = false): Promise<{ cleaned: string[] }> {
   const release = await acquireDeployLock();
   try {
     await cleanupExpiredContainers();
     const jobs = await loadJobs(); const cleaned: string[] = [];
     for (const { directory, job } of jobs) {
-      if (jobId ? job.id !== jobId : job.deployed || job.status === "completed" || job.expiresAt > Date.now()) continue;
+      const expiredKubernetes = !jobId && job.deploymentTarget === "managed-kubernetes" && job.expiresAt <= Date.now() && await expiredManagedKubernetesTest(job.id);
+      if (jobId ? job.id !== jobId : !expiredKubernetes && (job.deployed || job.status === "completed" || job.expiresAt > Date.now())) continue;
+      if(job.deploymentTarget==='vm')throw new Error(`Задание ${job.id} использует VM. Проверьте ресурсы командой infrastructure-status ${job.id}; очистка выполняется через infrastructure-cleanup.`);
+      if (job.deploymentTarget === "managed-kubernetes") {
+        await cleanupManagedKubernetes(job.id, undefined, purgeData);
+        cleaned.push(job.id);
+        continue;
+      }
+      if (job.deploymentTarget === "local-compose" || job.deploymentTarget === "local-kubernetes") {
+        if (!jobId) continue;
+        if (job.deploymentTarget === "local-compose") await cleanupLocalCompose(job.id, purgeData);
+        else await stopLocalKubernetes(job.id);
+        cleaned.push(job.id);
+        continue;
+      }
       await cleanupJobContainers(job.id);
       if (job.createAttempted && job.service) {
         const config = loadCloudruConfig();
