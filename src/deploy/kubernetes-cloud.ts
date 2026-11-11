@@ -31,9 +31,19 @@ const StateSchema = z.strictObject({ jobId: z.uuid(), projectId: z.uuid(), regis
   creationOperationId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
   runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   ownerDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  runtimeDigestVersion: z.literal(2).optional(),
   images: z.record(z.string(), z.string()).default({}),
   artifactIds: z.array(z.uuid()).max(120), expiresAt: z.number().optional(), hasPersistentData: z.boolean().default(true) });
 type KubernetesState = z.infer<typeof StateSchema>;
+
+export function kubernetesRuntimeDigest(value: unknown): string {
+  const serialized = JSON.stringify(value, (_key, current: unknown) => {
+    if (!current || typeof current !== "object" || Array.isArray(current)) return current;
+    const record = current as Record<string, unknown>;
+    return Object.fromEntries(Object.keys(record).sort().map(key => [key, record[key]]));
+  });
+  return createHash("sha256").update(serialized).digest("hex");
+}
 
 async function protectFile(filename: string, signal: AbortSignal): Promise<void> {
   if (process.platform === "win32") await runProcess("icacls", [filename, "/inheritance:r", "/grant:r", `${userInfo().username}:F`], { signal });
@@ -129,15 +139,17 @@ export async function startManagedKubernetes(input: LocalKubernetesInput, prepar
     throw new Error("Способ подключения к кластеру изменился относительно исходного задания.");
   sameKubernetesProject(config, state.projectId, state.registry);
   const ownerDigest = createHash("sha256").update(JSON.stringify(owner)).digest("hex");
-  if (input.updating && state.ownerDigest && state.ownerDigest !== ownerDigest) throw new Error("Восстановите исходные настройки ресурсов Kubernetes перед обновлением.");
+  if (state.ownerDigest && state.ownerDigest !== ownerDigest) throw new Error("Восстановите исходные настройки ресурсов Kubernetes перед продолжением или обновлением.");
   state.ownerDigest = ownerDigest;
   if (state.expiresAt && state.expiresAt <= Date.now()) throw new Error("Тестовое окно завершено. Выполните очистку кластера.");
-  const runtimeDigest = createHash("sha256").update(JSON.stringify({ plan, environments: input.environments, images: input.images, owner })).digest("hex");
-  if (!input.updating && (state.runtimeDigest && state.runtimeDigest !== runtimeDigest || !state.runtimeDigest && state.namespaceAttempted))
+  const runtimeDigest = kubernetesRuntimeDigest({ plan, environments: input.environments, images: input.images, owner });
+  const verifiedLegacyResume = input.resuming && state.runtimeDigestVersion === undefined && Boolean(state.runtimeDigest);
+  if (!input.updating && !verifiedLegacyResume && (state.runtimeDigest && state.runtimeDigest !== runtimeDigest || !state.runtimeDigest && state.namespaceAttempted))
     throw new Error("План или секреты изменились. Продолжение существующего приложения требует исходных настроек.");
   if (input.updating && state.runtimeDigest !== runtimeDigest) state.images = {};
   state.hasPersistentData ||= plan.volumes.length > 0;
   state.runtimeDigest = runtimeDigest;
+  state.runtimeDigestVersion = 2;
   const saveState = () => writeJournal(filename, state);
   await saveState();
   if (owner.existingClusterId) {
@@ -355,6 +367,8 @@ export async function managedKubernetesStatus(jobId: string) {
   if (!cluster) return { jobId, status: "deleted" };
   if (state.clusterId && cluster.id !== state.clusterId) throw new Error("Кластер не совпадает с журналом задания.");
   if (cluster.status !== "OBJECT_STATUS_RUNNING") return { jobId, clusterId: cluster.id, status: cluster.status };
+  if (!state.namespaceAttempted) return { jobId, clusterId: cluster.id, status: cluster.status,
+    phase: state.clusterVerified ? "preparing-application" : "cluster-ready" };
   const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal, [], state);
   try {
     const nodes = JSON.parse(await connection.run(["get", "nodes", "-o", "json"]));

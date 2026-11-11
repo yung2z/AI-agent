@@ -30,3 +30,21 @@ it("reads a bot token file into the configured runtime variable without printing
     await rmdir(directory);
   }
 });
+
+it("keeps proxy credentials in runtime settings and rejects invalid proxy files", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "agent-proxy-file-"));
+  const filename = path.join(directory, "proxy.txt");
+  const proxy = "http://proxy-user:proxy-password@proxy.example.net:3128/";
+  const log = vi.spyOn(console, "log").mockImplementation(() => {});
+  try {
+    mocks.deploy.mockResolvedValue({ jobId: "fixture", mode: "build" });
+    await writeFile(filename, proxy);
+    await runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, proxyFile: filename });
+    expect(mocks.deploy.mock.calls.at(-1)?.[1].settings.env).toMatchObject({ HTTPS_PROXY: proxy, HTTP_PROXY: proxy, NODE_USE_ENV_PROXY: "1" });
+    expect(JSON.stringify(log.mock.calls)).not.toContain("proxy-password");
+    await writeFile(filename, "file:///etc/passwd");
+    await expect(runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, proxyFile: filename })).rejects.toThrow("Проверьте файл прокси");
+  } finally {
+    log.mockRestore(); await rm(filename, { force: true }); await rmdir(directory);
+  }
+});

@@ -60,17 +60,25 @@ export async function publishDockerImage(image: string, target: string, config: 
   await mkdir(dockerConfig, { mode: 0o700 });
   await writeFile(path.join(dockerConfig, "config.json"), "{}", { mode: 0o600 });
   const command = async (args: string[], stdin?: string) => {
-    let diagnostic = "";
-    try {
-      return await runProcess("docker", ["--config", dockerConfig, ...args], {
-        signal, timeoutMs: 5 * 60_000, label: "Публикация образа", ...(stdin ? { stdin } : {}),
-        onStderrLine: line => { diagnostic = (diagnostic + "\n" + line).slice(-8000); },
-      });
-    } catch (error) {
-      const settings = deploymentSettings({ env: { REGISTRY_ID: config.keyId, REGISTRY_SECRET: config.keySecret } });
-      const message = redactDiagnosticLog(diagnostic || (error instanceof Error ? error.message : "Ошибка реестра"), settings);
-      await writeFile(path.join(directory, "registry-push.log"), message, { mode: 0o600 }).catch(() => {});
-      throw new Error(`Не удалось завершить публикацию образа в Cloud.ru (${args[0]}). Диагностика сохранена в registry-push.log.`, { cause: error });
+    for (let attempt = 0; ; attempt++) {
+      let diagnostic = "";
+      try {
+        return await runProcess("docker", ["--config", dockerConfig, ...args], {
+          signal, timeoutMs: 5 * 60_000, label: "Публикация образа", ...(stdin ? { stdin } : {}),
+          onStderrLine: line => { diagnostic = (diagnostic + "\n" + line).slice(-8000); },
+        });
+      } catch (error) {
+        const failure = diagnostic || (error instanceof Error ? error.message : "Ошибка реестра");
+        if (attempt < 2 && ["login", "push"].includes(args[0]!) &&
+          /\b(?:429|502|503|504)\b|connection reset|i\/o timeout|TLS handshake timeout|temporary failure in name resolution/i.test(failure)) {
+          await delay((attempt + 1) * 1000, undefined, { signal });
+          continue;
+        }
+        const settings = deploymentSettings({ env: { REGISTRY_ID: config.keyId, REGISTRY_SECRET: config.keySecret } });
+        const message = redactDiagnosticLog(failure, settings);
+        await writeFile(path.join(directory, "registry-push.log"), message, { mode: 0o600 }).catch(() => {});
+        throw new Error(`Не удалось завершить публикацию образа в Cloud.ru (${args[0]}). Диагностика сохранена в registry-push.log.`, { cause: error });
+      }
     }
   };
   try {

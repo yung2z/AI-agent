@@ -30,6 +30,7 @@ export interface DeployCommandOptions {
   hosting?: string;
   botMode?: string;
   botTokenFile?: string;
+  proxyFile?: string;
   entrypoint?: string; healthPath?: string; buildOnly?: boolean; yes?: boolean;
   llm?: boolean; port?: string; profile?: string; startCommand?: string; settingsFile?: string;
   kind?: string; staticDirectory?: string; keepWarm?: boolean; json?: boolean;
@@ -95,6 +96,17 @@ export async function runDeploymentCommand(source: string, options: DeployComman
       if (!/^\d{5,20}:[a-zA-Z0-9_-]{20,100}$/.test(token)) throw new Error();
       settings.env[settings.bot.tokenVariable] = token;
     } catch { throw new Error("Не удалось прочитать токен BotFather. Проверьте файл с одним токеном размером до 1 КиБ."); }
+  }
+  if (options.proxyFile) {
+    try {
+      if ((await stat(options.proxyFile)).size > 4096) throw new Error();
+      const proxy = new URL((await readFile(options.proxyFile, "utf8")).trim());
+      if (!["http:", "https:"].includes(proxy.protocol) || proxy.pathname !== "/" || proxy.search || proxy.hash) throw new Error();
+      settings.env.HTTP_PROXY = proxy.href;
+      settings.env.HTTPS_PROXY = proxy.href;
+      settings.env.NODE_USE_ENV_PROXY = "1";
+      settings.env.NO_PROXY ??= "localhost,127.0.0.1,::1";
+    } catch { throw new Error("Проверьте файл прокси. Ожидается один HTTP(S)-адрес размером до 4 КиБ. Данные доступа передаются приложению отдельно от модели."); }
   }
   const advanced = options.advanced ?? false;
   const localPreview = options.target === "local-http";

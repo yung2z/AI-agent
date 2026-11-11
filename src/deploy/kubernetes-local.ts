@@ -43,6 +43,7 @@ export interface LocalKubernetesInput {
   images: Record<string, string>; environments: Record<string, Record<string, string>>; users: Record<string, string>;
   entryService: string; entryPort: number; progress: (message: string) => void;
   updating?: boolean;
+  resuming?: boolean;
   revisionId?: string;
 }
 

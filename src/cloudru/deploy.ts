@@ -101,6 +101,12 @@ export class CloudruPublisher implements CloudPublisher {
     if (!uri.startsWith("https://")) throw new Error("Cloud.ru: недопустимый публичный адрес сервиса.");
     return uri;
   }
+  async logs(name: string, ownerId: string, signal: AbortSignal) {
+    if (!await this.publicUrl(name, ownerId, signal)) throw new Error("Облачное приложение не найдено.");
+    const response = await this.api("GET", `/v2/containers/${encodeURIComponent(name)}/logs`, signal);
+    return z.object({ data: z.array(z.object({ timestamp: z.string().max(100), message: z.string().max(65536),
+      level: z.string().max(50).optional(), podName: z.string().max(253).optional() })).max(1000) }).parse(response).data;
+  }
   async revisionReady(name: string, ownerId: string, image: string, signal: AbortSignal): Promise<boolean> {
     const result = AppSchema.parse(await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal));
     if (result.name !== name || result.description !== `deploy-agent-job:${ownerId}`) throw new Error("Сервис не принадлежит этому приложению.");

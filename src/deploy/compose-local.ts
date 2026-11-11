@@ -344,7 +344,7 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
   if (options.resumeJobId && (!options.managedKubernetes || options.buildOnly)) throw new Error("Продолжение задания поддерживается для облачного Kubernetes.");
   const id = options.resumeJobId ? z.uuid().parse(options.resumeJobId) : randomUUID(), directory = path.join(JOBS_ROOT, id);
   const unlock = await acquireDeployLock();
-  const signal = AbortSignal.timeout(options.managedKubernetes ? 120 * 60_000 : 30 * 60_000);
+  let signal = AbortSignal.timeout(options.managedKubernetes ? 120 * 60_000 : 30 * 60_000);
   let job: DeploymentJob = { id, createdAt: Date.now(), expiresAt: Date.now() + 30 * 60_000,
     status: "preparing", deployed: false, createAttempted: false, publishAttempted: false,
     deploymentTarget: options.managedKubernetes ? "managed-kubernetes" : options.kubernetes ? "local-kubernetes" : "local-compose", ...projectIdentity(sourceInput),
@@ -362,6 +362,9 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
       if (saved.status === "failed" && !saved.createAttempted && !saved.publishAttempted) throw new Error("Ресурсы задания уже очищены. Создайте новый деплой.");
       const cloud = loadCloudruConfig();
       if (saved.projectId !== cloud.projectId || saved.registry !== cloud.registry) throw new Error("Для продолжения нужны исходные проект и реестр.");
+      const remaining = saved.expiresAt - Date.now();
+      if (remaining <= 0) throw new Error(`Срок разрешённого теста завершён. Выполните deploy-cleanup ${id}.`);
+      signal = AbortSignal.any([signal, AbortSignal.timeout(remaining)]);
       job = saved; validResume = true; job.status = "preparing"; delete job.error;
     }
     await mkdir(directory, { recursive: true, mode: 0o700 });
@@ -371,18 +374,26 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
     else await runProcess("docker", ["compose", "version"], { signal, label: "Проверка Docker Compose" });
     progress("Получаем безопасный снимок проекта");
     await recordEvent(directory, "fetching-source");
-    let source = await prepareSource(sourceInput, directory, signal, undefined, ".", options.prepareApplication ? undefined : options.composeFile ? [options.composeFile] : COMPOSE_FILE_NAMES);
+    const resumed = options.resumeJobId ? await loadComposeSnapshot(directory) : undefined;
+    if (options.resumeJobId && (!resumed || resumed.target !== "managed-kubernetes")) throw new Error("Не найден сохранённый план продолжения Kubernetes.");
+    if (resumed) {
+      const snapshotDirectory = path.resolve(directory, "source");
+      if (path.dirname(snapshotDirectory) !== path.resolve(JOBS_ROOT, id)) throw new Error("Недопустимый каталог снимка задания.");
+      await rm(snapshotDirectory, { recursive: true, force: true });
+      await rm(path.join(directory, "source.tar.gz"), { force: true });
+    }
+    let source = await prepareSource(sourceInput, directory, signal, undefined, ".", resumed || options.prepareApplication ? undefined : options.composeFile ? [options.composeFile] : COMPOSE_FILE_NAMES);
     if (!options.resumeJobId) {
       job.sourceIdentity = source.identity; job.snapshotHash = source.hash;
       await saveJob(directory, job);
     }
     await recordEvent(directory, "reading-compose");
-    const limits = options.prepareApplication ? await loadExecutionLimits() : undefined;
-    const preparation = options.prepareApplication ? await withLlmBudget({ maxRequests: 3, requests: 0, inputBytes: 0,
+    const limits = !resumed && options.prepareApplication ? await loadExecutionLimits() : undefined;
+    const preparation = !resumed && options.prepareApplication ? await withLlmBudget({ maxRequests: 3, requests: 0, inputBytes: 0,
       maxKopecks: limits!.maxLlmRubPerJob * 100, signal, ...(limits!.llmTariff ? { ownerTariff: limits!.llmTariff } : {}) },
     () => prepareApplication(source.directory, options.composeFile, options.prepareApplication!, options.askPreparation)) : undefined;
-    let plan = preparation?.plan ?? await readComposePlan(source.directory, options.composeFile);
-    if (plan) {
+    let plan = resumed ? structuredClone(resumed.plan) : preparation?.plan ?? await readComposePlan(source.directory, options.composeFile);
+    if (plan && !resumed) {
       const hosts = await addApplicationEgress(plan, signal);
       if (hosts.length) preparation?.notes.push(`HTTPS-доступ приложения разрешён к ${hosts.join(", ")}.`);
     }
@@ -390,7 +401,7 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
       progress("Агент подготовил план компонентов");
       await writeFile(path.join(directory, "application-preparation.json"), JSON.stringify({ notes: preparation.notes, entryService: preparation.entryService }, null, 2), { mode: 0o600 });
     }
-    if (!options.prepareApplication && plan && Object.values(plan.services).some(service => service.build)) {
+    if (!resumed && !options.prepareApplication && plan && Object.values(plan.services).some(service => service.build)) {
       progress("Compose содержит сборку. Получаем полный снимок исходников");
       await rm(path.join(directory, "source"), { recursive: true, force: true });
       await rm(path.join(directory, "source.tar.gz"), { force: true });
@@ -425,15 +436,15 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
     }
     const candidates = Object.entries(plan.services).filter(([, service]) => service.ports.length > 0);
     const webCandidates = candidates.filter(([name]) => /(?:^|[-_])(?:frontend|web|gateway|proxy)(?:[-_]|$)/.test(name));
-    const entryService = options.service ?? preparation?.entryService ?? (candidates.length === 1 ? candidates[0]![0] : webCandidates.length === 1 ? webCandidates[0]![0] :
+    const entryService = options.service ?? resumed?.entryService ?? preparation?.entryService ?? (candidates.length === 1 ? candidates[0]![0] : webCandidates.length === 1 ? webCandidates[0]![0] :
       await options.selectService?.(candidates.map(([name, service]) => ({ name, ports: service.ports }))));
     if (!entryService || !plan.services[entryService]) throw new Error("Выберите HTTP-сервис через --service. Найдены сервисы " + Object.keys(plan.services).join(", "));
     const ports = plan.services[entryService]!.ports;
-    const entryPort = options.port ?? (ports.length === 1 ? ports[0] : undefined);
+    const entryPort = options.port ?? resumed?.entryPort ?? (ports.length === 1 ? ports[0] : undefined);
     if (!entryPort || !Number.isInteger(entryPort) || entryPort < 1 || entryPort > 65535) throw new Error("Задайте внутренний HTTP-порт через --port.");
-    const healthPath = options.healthPath ?? preparation?.healthPath ?? "/";
+    const healthPath = options.healthPath ?? resumed?.healthPath ?? preparation?.healthPath ?? "/";
     if (!/^\/[a-zA-Z0-9/_-]*$/.test(healthPath) || healthPath.startsWith("//")) throw new Error("Недопустимый путь HTTP-проверки.");
-    let overrides: ServiceEnvironment = Object.fromEntries(Object.entries(structuredClone(options.runtimeEnvironment ?? {}))
+    let overrides: ServiceEnvironment = Object.fromEntries(Object.entries(structuredClone(options.runtimeEnvironment ?? resumed?.overrides ?? {}))
       .filter(([name]) => Object.hasOwn(plan!.services, name)));
     if (options.runtimeEnvFile) {
       if ((await stat(options.runtimeEnvFile)).size > 64 * 1024) throw new Error("Runtime-файл больше 64 КиБ.");
@@ -474,7 +485,7 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
     }
     job.status = "building"; await saveJob(directory, job); await recordEvent(directory, "building-components");
     const images: Record<string, string> = {};
-    const reusable = Object.values(plan.services).some(service => service.kind === "worker") ? undefined : await reusableImages(source.hash, plan);
+    const reusable = resumed || Object.values(plan.services).some(service => service.kind === "worker") ? undefined : await reusableImages(source.hash, plan);
     if (reusable) progress("Используем ранее собранные образы этого снимка проекта");
     const buildCache = new Map<string, string>();
     const users: Record<string, string> = {};
@@ -483,6 +494,14 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
     await writeFile(path.join(publicDockerConfig, "config.json"), "{}", { mode: 0o600 });
     for (const [name, service] of Object.entries(plan.services)) {
       progress(`Подготавливаем сервис ${name}`);
+      if (resumed) {
+        const image = resumed.images[name], user = resumed.users[name];
+        if (!image || !user) throw new Error(`Не сохранены образ и пользователь компонента ${name}.`);
+        await runProcess("docker", ["image", "inspect", "--format", "{{.Id}}", image], { signal, label: `Проверка сохранённого образа ${name}` });
+        images[name] = image; users[name] = user;
+        progress(`Используем сохранённый образ компонента ${name}`);
+        continue;
+      }
       if (reusable?.[name] && service.build) images[name] = reusable[name];
       else if (service.build) {
         const key = JSON.stringify(service.build);
@@ -516,6 +535,10 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
       }
     }
     const state = { jobId: id, services: review.services, entryService, entryPort, volumes: plan.volumes, images: Object.values(images) };
+    if (resumed && !isDeepStrictEqual({ plan, environments, images, users, entryService, entryPort, healthPath },
+      { plan: resumed.plan, environments: resumed.environments, images: resumed.images, users: resumed.users,
+        entryService: resumed.entryService, entryPort: resumed.entryPort, healthPath: resumed.healthPath }))
+      throw new Error("Для продолжения восстановите сохранённые план, образы и runtime-переменные приложения.");
     await saveComposeSnapshot(directory, { version: 1, source: sourceInput,
       ...(options.composeFile ? { composeFile: options.composeFile } : {}),
       target: options.managedKubernetes ? "managed-kubernetes" : options.kubernetes ? "local-kubernetes" : "local-compose",
@@ -526,7 +549,8 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
     let url: string;
     if (options.managedKubernetes && infrastructure) {
       started = true;
-      url = await startManagedKubernetes({ id, directory, plan, images, environments, users, entryService, entryPort, progress }, infrastructure, signal);
+      url = await startManagedKubernetes({ id, directory, plan, images, environments, users, entryService, entryPort, progress,
+        ...(resumed ? { resuming: true } : {}) }, infrastructure, signal);
     } else if (options.kubernetes) {
       started = true;
       url = await startLocalKubernetes({ id, directory, plan, images, environments, users, entryService, entryPort, progress }, signal);
@@ -549,8 +573,12 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
   } catch (error) {
     if (!validResume) throw error;
     job.status = "failed"; job.error = error instanceof Error ? error.message : "Ошибка Compose.";
-    if (options.resumeJobId && !started && job.createAttempted) job.status = "cleanup-required";
-    if (started) {
+    await saveJob(directory, job);
+    if (options.resumeJobId && job.createAttempted) {
+      job.status = "cleanup-required";
+      progress(`Продолжение остановлено. Ресурсы задания сохранены. Повторите --resume ${id} или выполните deploy-cleanup ${id}.`);
+    }
+    if (started && !options.resumeJobId) {
       if (!options.kubernetes && !options.managedKubernetes) await captureComposeFailure(id, directory, runtimeEnvironments).catch(() => {});
       try {
         if (options.managedKubernetes) await cleanupManagedKubernetes(id, progress);

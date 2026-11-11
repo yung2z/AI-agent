@@ -18,7 +18,10 @@ import { runUpdateCommand } from "./ui/update-command.js";
 import { recoverUpdate } from "./deploy/update-recovery.js";
 import { buildCiArtifacts, ciWorkflow } from "./deploy/ci-artifacts.js";
 import { writeFile } from "node:fs/promises";
-import { resolveDeployment } from "./deploy/deployment-spec.js";
+import { resolveDeployment, loadDeploymentSpec } from "./deploy/deployment-spec.js";
+import { TelegramBot } from "./cloudru/telegram.js";
+import { redactDiagnosticLog } from "./deploy/diagnostics.js";
+import { CloudruPublisher } from "./cloudru/deploy.js";
 import { confirm, isCancel } from "@clack/prompts";
 import { watchDeployment } from "./deploy/watch.js";
 
@@ -116,6 +119,7 @@ export function createProgram(): Command {
     .option("--advanced", "Показать технические параметры")
     .option("--no-llm", "Отключить рекомендации модели")
     .option("--settings-file <file>", "Уточнённые настройки и runtime-переменные приложения")
+    .option("--proxy-file <path>", "Файл с HTTP(S)-прокси для исходящих запросов приложения")
     .option("--runtime-env-file <file>", "Обновлённые runtime-переменные нескольких сервисов")
     .option("--service <name>", "Входной сервис Compose-приложения")
     .option("--port <number>", "Обновлённый внутренний порт входного сервиса")
@@ -212,6 +216,7 @@ export function createProgram(): Command {
     .option("--hosting <type>", "Размещение статического frontend: s3 или container")
     .option("--bot-mode <mode>", "Telegram-бот: webhook или polling")
     .option("--bot-token-file <path>", "Файл с токеном BotFather для runtime-переменной бота")
+    .option("--proxy-file <path>", "Файл с HTTP(S)-прокси для исходящих запросов приложения")
     .option("--keep-warm", "Держать 1 экземпляр постоянно; оплачивается и без запросов")
     .option("--json", "Печатать итоговый результат в JSON")
     .description("Собрать проект и получить ссылку на приложение")
@@ -251,6 +256,31 @@ export function createProgram(): Command {
     .action(async (jobId: string) => {
       const saved = (await loadJobs()).find(({ job }) => job.id === jobId);
       console.log(JSON.stringify(await (saved?.job.deploymentTarget === "managed-kubernetes" ? managedKubernetesStatus(jobId) : localKubernetesStatus(jobId)), null, 2));
+    });
+  program.command("logs").argument("<deployment>", "Ссылка приложения или UUID деплоя Container Apps")
+    .description("Показать последние облачные логи приложения")
+    .action(async reference => {
+      const deployment = await resolveDeployment(reference);
+      if (!deployment.job.service) throw new Error("Для этого типа размещения используйте history с ID задания.");
+      const spec = await loadDeploymentSpec(deployment.directory, deployment.job);
+      const publisher = new CloudruPublisher(loadCloudruConfig());
+      const logs = await publisher.logs(deployment.job.service, deployment.job.serviceOwnerId ?? deployment.job.id, AbortSignal.timeout(30000));
+      console.log(JSON.stringify(logs.map(line => ({ ...line, message: redactDiagnosticLog(line.message, spec.settings) })), null, 2));
+    });
+  program.command("bot-status").argument("<deployment>", "Ссылка приложения или UUID Telegram-деплоя")
+    .description("Проверить режим Telegram, очередь webhook и ошибку доставки")
+    .action(async reference => {
+      const deployment = await resolveDeployment(reference);
+      const spec = await loadDeploymentSpec(deployment.directory, deployment.job);
+      const bot = spec.settings.bot;
+      if (!bot) throw new Error("В сохранённом плане этого приложения Telegram-бот не настроен.");
+      const client = new TelegramBot(spec.settings.env[bot.tokenVariable] ?? "");
+      const info = await client.webhookInfo(AbortSignal.timeout(20000));
+      console.log(JSON.stringify({ jobId: deployment.job.id, botUrl: deployment.job.botUrl, mode: bot.mode,
+        configurationMatches: bot.mode === "polling" ? info.url === "" : info.url === deployment.job.url + bot.webhookPath,
+        webhookUrl: info.url || null, pendingUpdates: info.pending_update_count,
+        deliveryError: info.url && info.last_error_message ? redactDiagnosticLog(info.last_error_message, spec.settings) : null,
+        check: "Отправьте боту тестовое сообщение и проверьте ответ." }, null, 2));
     });
   program.command("kubernetes-stop").argument("<jobId>", "UUID локального Kubernetes-приложения")
     .description("Удалить тестовый Kubernetes-кластер вместе с его данными")

@@ -1,6 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import { ManagedKubernetes, KubernetesConfigSchema } from "../src/cloudru/kubernetes.js";
-import { trustedKubeConfig } from "../src/deploy/kubernetes-cloud.js";
+import { trustedKubeConfig, kubernetesRuntimeDigest } from "../src/deploy/kubernetes-cloud.js";
 import { renderKubernetesPlan } from "../src/deploy/kubernetes-plan.js";
 import { setTimeout as delay } from "node:timers/promises";
 
@@ -16,6 +16,12 @@ const cluster = { id: clusterId, projectId, name: `agent-${jobId}`, status: "OBJ
   networkConfiguration: { cpEndpoints: [{ network: "NETWORK_TYPE_PUBLIC", address: "https://203.0.113.20:6443" }] } };
 
 describe("managed Kubernetes boundaries", () => {
+  it("compares saved runtime plans independently of object key order", () => {
+    const before = { images: { worker: "image-b", api: "image-a" }, plan: { services: { api: { ports: [8080], environment: { B: "2", A: "1" } } } } };
+    const restored = { plan: { services: { api: { environment: { A: "1", B: "2" }, ports: [8080] } } }, images: { api: "image-a", worker: "image-b" } };
+    expect(kubernetesRuntimeDigest(before)).toBe(kubernetesRuntimeDigest(restored));
+    expect(kubernetesRuntimeDigest(before)).not.toBe(kubernetesRuntimeDigest({ ...restored, images: { api: "changed", worker: "image-b" } }));
+  });
   it("retries a transient status read and observes readiness at the full hour", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.mocked(delay).mockImplementation(async milliseconds => { vi.setSystemTime(Date.now() + Number(milliseconds)); });

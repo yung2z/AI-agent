@@ -44,6 +44,28 @@ it("does not send credentials to an arbitrary auth realm", async () => {
   expect(JSON.stringify(fetchMock.mock.calls)).not.toContain(config.keySecret);
 });
 
+it("retries a temporary registry login failure using the same publication target", async () => {
+  const directory = await mkdtemp(path.join(os.tmpdir(), "agent-registry-test-"));
+  const target = `${config.registry}/agent-${id}:snapshot`;
+  const expected = `${config.registry}/agent-${id}@sha256:${"a".repeat(64)}`;
+  let logins = 0;
+  processMock.mockImplementation(async (_executable, args, options) => {
+    if (args.includes("login") && ++logins === 1) {
+      options.onStderrLine("login failed with status: 503 Service Unavailable");
+      throw new Error("login failed");
+    }
+    return args.includes("inspect") ? JSON.stringify([expected]) : "";
+  });
+  try {
+    expect(await publishDockerImage("image", target, config, directory, AbortSignal.timeout(10000))).toBe(expected);
+    expect(logins).toBe(2);
+    expect(processMock.mock.calls.filter(([, args]) => args.includes("push")).at(-1)?.[1].at(-1)).toBe(target);
+  } finally {
+    if (path.dirname(directory) !== path.resolve(os.tmpdir()) || !path.basename(directory).startsWith("agent-registry-test-")) throw new Error("Unsafe test cleanup");
+    await rm(directory, { recursive: true, force: true });
+  }
+});
+
 it("accepts a missing image without DELETE", async () => {
   const fetchMock = vi.fn().mockResolvedValueOnce(probe()).mockResolvedValueOnce(auth()).mockResolvedValueOnce(new Response(null, { status: 404 }));
   vi.stubGlobal("fetch", fetchMock);
