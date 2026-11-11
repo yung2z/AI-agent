@@ -31,6 +31,13 @@ jobs:
           '/app/out' '--output-dir' '../build-artifacts' '--image'
           'golang:1.26-alpine' '--command' 'go build -o /app/out/cobra-cli .'
         working-directory: deployment-agent
+      - name: Build diagnostics
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: build-diagnostics
+          path: deployment-agent/.deploy-agent/jobs/**/*.log
+          retention-days: 7
       - uses: actions/upload-artifact@v4
         with:
           name: application-build

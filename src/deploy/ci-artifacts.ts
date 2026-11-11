@@ -115,6 +115,8 @@ export function ciWorkflow(options: { artifact: string; image?: string; command?
       { uses: "actions/setup-node@v4", with: { "node-version": "24" } },
       { name: "Install deployment agent", run: "npm ci", "working-directory": "deployment-agent" },
       { name: "Build", run: "node --import tsx src/main.ts " + args.map(shellQuote).join(" "), "working-directory": "deployment-agent" },
+      { name: "Build diagnostics", if: "failure()", uses: "actions/upload-artifact@v4",
+        with: { name: "build-diagnostics", path: "deployment-agent/.deploy-agent/jobs/**/*.log", "retention-days": 7 } },
       { uses: "actions/upload-artifact@v4", with: { name: "application-build", path: "build-artifacts/", "if-no-files-found": "error", "retention-days": 7 } },
     ] } } });
 }

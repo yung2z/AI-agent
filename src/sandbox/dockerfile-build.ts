@@ -22,7 +22,11 @@ export async function buildDockerfile(job: SandboxJob, dockerfile: string, signa
       try { await docker(["exec", builder, "buildctl", "debug", "workers"], { timeoutMs: 5000 }); ready = true; break; }
       catch { signal.throwIfAborted(); await delay(500, undefined, { signal }); }
     }
-    if (!ready) throw new Error("Изолированный сборщик Dockerfile не запустился.");
+    if (!ready) {
+      await docker(["logs", "--tail", "100", builder], { stdoutFile: path.join(job.directory, "builder.log"),
+        stderrFile: path.join(job.directory, "builder-stderr.log") }).catch(() => {});
+      throw new Error("Изолированный сборщик Dockerfile не запустился. Подробности сохранены в builder.log и builder-stderr.log задания.");
+    }
     await docker(["exec", builder, "mkdir", "-p", "/home/user/context", "/home/user/plan"]);
     const archive = path.join(job.directory, "context.tar");
     await packSource(job.source, archive, new Set(job.executablePaths ?? []));
