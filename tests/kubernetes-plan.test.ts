@@ -1,6 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { renderKubernetesPlan } from "../src/deploy/kubernetes-plan.js";
 import type { ComposeApplicationPlan } from "../src/deploy/compose-plan.js";
+import { startLocalKubernetes } from "../src/deploy/kubernetes-local.js";
 
 const app: ComposeApplicationPlan = {
   services: {
@@ -14,6 +15,26 @@ const envs = { api: { DB_PASSWORD: "value with $ literal" }, worker: {}, postgre
 const users = { api: "node", worker: "1000:1000", postgres: "999:999" };
 const render = () => renderKubernetesPlan(app, images, envs, users, "demo-space", "api", 3000);
 describe("renderKubernetesPlan", () => {
+  it("explains the local Kubernetes external API limitation before creating resources", async () => {
+    const copy = structuredClone(app);
+    copy.services.api!.egressDestinations = ["1.1.1.1"];
+    await expect(startLocalKubernetes({ id: "7128fc3b-0264-4579-8dfe-414cbb904ad4", directory: "unused",
+      plan: copy, images, environments: envs, users, entryService: "api", entryPort: 3000, progress: () => {} },
+    new AbortController().signal)).rejects.toThrow(/внешними HTTPS API/);
+  });
+  it("renders the selected component resource profile", () => {
+    const copy = structuredClone(app); copy.services.api!.resourceProfile = "medium";
+    const result = renderKubernetesPlan(copy, images, envs, users, "demo-space", "api", 3000);
+    const api = result.resources.find((item: any) => item.kind === "Deployment" && item.metadata.name === "api") as any;
+    expect(api.spec.template.spec.containers[0].resources.limits).toEqual({ cpu: "1000m", memory: "1024Mi" });
+  });
+  it("changes the pod template for an environment-only update without publishing secret values", () => {
+    const revisionId = "7128fc3b-0264-4579-8dfe-414cbb904ad4";
+    const result = renderKubernetesPlan(app, images, envs, users, "demo-space", "api", 3000, { revisionId });
+    const api = result.resources.find((item: any) => item.kind === "Deployment" && item.metadata.name === "api") as any;
+    expect(api.spec.template.metadata.annotations).toEqual({ "deploy-agent/revision": revisionId });
+    expect(JSON.stringify(result.resources)).not.toContain(envs.api.DB_PASSWORD);
+  });
   it("preserves a custom container hostname as a namespace-scoped DNS alias", () => {
     const copy = structuredClone(app); copy.services.postgres!.aliases = ["database"];
     const result = renderKubernetesPlan(copy, images, envs, users, "demo-space", "api", 3000);

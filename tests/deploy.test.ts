@@ -47,6 +47,71 @@ function dependencies(): DeployDependencies & { runner: any; publisher: any; pub
   };
 }
 
+it("preserves pending Kubernetes cleanup when deploying an unrelated container application", async () => {
+  const id = "9ec7150e-056d-4863-b12d-ea036626eecc";
+  const directory = path.join(jobsRoot, id);
+  await mkdir(directory, { recursive: true });
+  const pending = { id, status: "cleanup-required", deploymentTarget: "managed-kubernetes", createdAt: 1, expiresAt: 2,
+    createAttempted: false, deployed: false, publishAttempted: false, error: "Deletion not confirmed" };
+  await writeFile(path.join(directory, "job.json"), JSON.stringify(pending));
+  const deps = dependencies();
+  deps.cleanupJobContainers = vi.fn().mockResolvedValue(undefined);
+  await deployProject(source, { approve: async () => true }, deps);
+  expect(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8"))).toEqual(pending);
+  expect(deps.cleanupJobContainers).not.toHaveBeenCalledWith(id);
+});
+
+it("updates the owned Container Service and preserves its URL and previous release", async () => {
+  const deps = dependencies();
+  deps.publisher.update = vi.fn().mockResolvedValue(undefined);
+  const first = await deployProject(source, { approve: async () => true }, deps);
+  await writeFile(path.join(source, "app.mjs"), "export default 'revision-two';");
+  const second = await deployProject(source, { updateJobId: first.jobId, approve: async () => true }, deps);
+  expect(deps.publisher.create).toHaveBeenCalledTimes(1);
+  expect(deps.publisher.update).toHaveBeenCalledWith(`agent-${first.jobId}`, expect.stringContaining(`/agent-${second.jobId}@sha256:`),
+    first.jobId, second.jobId, expect.any(AbortSignal), expect.any(Object));
+  expect(second).toHaveProperty("url", "https://app.example.com");
+  const oldJob = JSON.parse(await readFile(path.join(jobsRoot, first.jobId, "job.json"), "utf8"));
+  const newJob = JSON.parse(await readFile(path.join(jobsRoot, second.jobId, "job.json"), "utf8"));
+  expect(oldJob.deployed).toBe(false);
+  expect(newJob).toMatchObject({ deployed: true, deploymentId: first.jobId, previousJobId: first.jobId, serviceOwnerId: first.jobId });
+  expect(oldJob.image).toContain("@sha256:");
+  expect(deps.publisher.removeOwned).not.toHaveBeenCalled();
+}, 15000);
+
+it("restores the previous image when a new revision fails its public check", async () => {
+  const deps = dependencies();
+  deps.publisher.update = vi.fn().mockResolvedValue(undefined);
+  const first = await deployProject(source, { approve: async () => true }, deps);
+  deps.cloudHealth = vi.fn().mockRejectedValueOnce(new Error("new-revision-failed")).mockResolvedValue(true);
+  await expect(deployProject(source, { updateJobId: first.jobId, approve: async () => true }, deps)).rejects.toThrow("new-revision-failed");
+  expect(deps.publisher.update).toHaveBeenCalledTimes(2);
+  const rollback = deps.publisher.update.mock.calls[1];
+  expect(rollback[0]).toBe(`agent-${first.jobId}`);
+  expect(rollback[1]).toContain(`/agent-${first.jobId}@sha256:`);
+  expect(deps.publisher.removeOwned).not.toHaveBeenCalled();
+  expect(JSON.parse(await readFile(path.join(jobsRoot, first.jobId, "job.json"), "utf8")).deployed).toBe(true);
+}, 15000);
+
+it("rejects updating an unrelated source before building or publishing it", async () => {
+  const deps = dependencies();
+  const first = await deployProject(source, { approve: async () => true }, deps);
+  const other = path.join(root, "other"); await mkdir(other);
+  await expect(deployProject(other, { updateJobId: first.jobId, approve: async () => true }, deps)).rejects.toThrow("Репозиторий отличается");
+  expect(deps.publisher.create).toHaveBeenCalledTimes(1);
+});
+
+it("updates local previews with their original runtime identity and address", async () => {
+  const deps = dependencies();
+  deps.startPreview = vi.fn().mockResolvedValue("http://127.0.0.1:34567");
+  const first = await deployProject(source, { localPreview: true }, deps);
+  const second = await deployProject(source, { localPreview: true, updateJobId: first.jobId }, deps);
+  expect(second).toHaveProperty("url", "http://127.0.0.1:34567");
+  expect(deps.startPreview).toHaveBeenLastCalledWith(expect.any(Object), expect.any(String), expect.any(Object), expect.any(AbortSignal), expect.any(Function),
+    { id: first.jobId, directory: path.join(jobsRoot, first.jobId), url: "http://127.0.0.1:34567" });
+  expect(deps.publisher.create).not.toHaveBeenCalled();
+}, 15000);
+
 it("build-only never publishes or creates cloud resources and cleans workspace", async () => {
   const deps = dependencies();
   const result = await deployProject(source, { buildOnly: true }, deps);

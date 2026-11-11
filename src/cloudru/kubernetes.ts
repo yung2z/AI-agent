@@ -122,7 +122,13 @@ export class ManagedKubernetes {
     const startedAt = Date.now();
     progress("Создание Kubernetes может занять около часа. Проверяем статус раз в минуту; после готовности деплой продолжится автоматически.");
     for (let attempt = 0; attempt <= 60; attempt++) {
-      const cluster = await this.ownedCluster(jobId, signal);
+      let cluster: ManagedCluster | undefined;
+      try { cluster = await this.ownedCluster(jobId, signal); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof Error) || !/HTTP (429|50[0234])\.|соединение прервано/.test(error.message)) throw error;
+        progress("Cloud.ru временно не отвечает на проверку статуса. Повторяем через минуту");
+      }
       if (cluster?.status === "OBJECT_STATUS_RUNNING") return cluster;
       if (cluster && ["OBJECT_STATUS_ERROR", "OBJECT_STATUS_DELETED"].includes(cluster.status)) {
         let code: number | undefined;

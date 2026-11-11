@@ -3,6 +3,7 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
 import { readComposePlan } from "../src/deploy/compose-plan.js";
+import { missingServiceEnvironment, resolveServiceEnvironment, renderLocalCompose } from "../src/deploy/compose-local.js";
 
 const dirs: string[] = [];
 async function project(text?: string): Promise<string> {
@@ -13,6 +14,33 @@ async function project(text?: string): Promise<string> {
 afterEach(async () => { await Promise.all(dirs.splice(0).map((directory) => rm(directory, { recursive: true, force: true }))); });
 
 describe("readComposePlan", () => {
+  it("applies a component resource profile to the local runtime", async () => {
+    const plan = (await readComposePlan(await project('services:\n  app:\n    image: nginx:alpine\n    expose: [8080]\n')))!;
+    plan.services.app!.resourceProfile = "medium";
+    const runtime = renderLocalCompose(plan, { app: "sha256:" + "a".repeat(64) }, {}, "7128fc3b-0264-4579-8dfe-414cbb904ad4", "app", 8080);
+    expect(runtime.services.app).toMatchObject({ cpus: 1, mem_limit: "1024m", memswap_limit: "1024m" });
+  });
+  it("resolves required shared references and URL passwords from explicit inputs", async () => {
+    const plan = (await readComposePlan(await project('services:\n  database:\n    image: postgres:18\n    environment: { PASSWORD: "${PASSWORD:?Required}" }\n  app:\n    image: example/app:1\n    environment: { CONNECTION: "postgresql://user:${PASSWORD:?Required}@database:5432/app" }\n')))!;
+    expect(missingServiceEnvironment(plan, {})).toEqual([{ service: "database", variables: ["PASSWORD"] }]);
+    const result = resolveServiceEnvironment(plan, { database: { PASSWORD: "p@ss:/?#%word" } });
+    expect(result.database!.PASSWORD).toBe("p@ss:/?#%word");
+    const connection = new URL(result.app!.CONNECTION!);
+    expect(connection.hostname).toBe("database");
+    expect(decodeURIComponent(connection.password)).toBe("p@ss:/?#%word");
+    expect(result.app).not.toHaveProperty("PASSWORD");
+  });
+  it("requires missing variables and rejects ambiguous shared values", async () => {
+    const plan = (await readComposePlan(await project('services:\n  first:\n    image: example/app:1\n    environment: { KEY: "${KEY}" }\n  second:\n    image: example/app:1\n    environment: { KEY: "${KEY}" }\n  third:\n    image: example/app:1\n    environment: { VALUE: "prefix-${KEY}" }\n')))!;
+    expect(() => resolveServiceEnvironment(plan)).toThrow(/задайте KEY/);
+    expect(() => resolveServiceEnvironment(plan, { first: { KEY: "one" }, second: { KEY: "two" } })).toThrow(/разные значения/);
+  });
+  it("preserves short-form named-volume modes while rejecting host binds and the Docker socket", async () => {
+    const plan = await readComposePlan(await project('services:\n  app:\n    image: app\n    volumes: ["data:/srv/data:ro"]\nvolumes:\n  data: {}\n'));
+    expect(plan?.services.app!.volumes).toEqual([{ name: "data", target: "/srv/data", readOnly: true }]);
+    await expect(readComposePlan(await project('services:\n  app:\n    image: app\n    volumes: ["./data:/srv/data:ro"]\n'))).rejects.toThrow(/каталог хоста/);
+    await expect(readComposePlan(await project('services:\n  app:\n    image: app\n    volumes: ["/var/run/docker.sock:/var/run/docker.sock:ro"]\n'))).rejects.toThrow(/Docker-демону/);
+  });
   it("returns undefined when Compose is absent", async () => { expect(await readComposePlan(await project())).toBeUndefined(); });
   it("resolves nested Compose build contexts relative to its file and image defaults without host variables", async () => {
     const directory = await project();

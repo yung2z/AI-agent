@@ -1,7 +1,27 @@
-import { expect, it } from "vitest";
-import { buildkitCreateArgs, finalizeRailpackPlan, isPreProjectFrontendCrash, railpackRuntimeVersionEnv } from "../src/sandbox/railpack-runner.js";
+import { afterEach, expect, it, vi } from "vitest";
+import { buildkitCreateArgs, buildkitMemoryMiB, finalizeRailpackPlan, isPreProjectFrontendCrash, railpackRuntimeVersionEnv } from "../src/sandbox/railpack-runner.js";
 import { deploymentSettings } from "../src/deploy/settings.js";
 import { containerPayload } from "../src/cloudru/deploy.js";
+afterEach(() => vi.unstubAllEnvs());
+
+it("uses the owner-selected AppArmor profile for rootless builders on hosted CI", () => {
+  vi.stubEnv("BUILDKIT_APPARMOR_PROFILE", "deploy-agent-buildkit");
+  const job = { id: "770d47c3-e8d2-4569-8980-b1c1183210f7", source: "unused", directory: "unused", entrypoint: "", expiresAt: 1 };
+  expect(buildkitCreateArgs(job)).toContain("apparmor=deploy-agent-buildkit");
+  vi.stubEnv("BUILDKIT_APPARMOR_PROFILE", "bad profile");
+  expect(() => buildkitCreateArgs(job)).toThrow(/AppArmor/);
+});
+
+it("accepts bounded builder memory only from owner configuration and keeps runtime resources separate", () => {
+  vi.stubEnv("BUILDKIT_MEMORY_MIB", "6144");
+  const args = buildkitCreateArgs({ id: "770d47c3-e8d2-4569-8980-b1c1183210f7", source: "unused", directory: "unused", entrypoint: "", expiresAt: 1 });
+  expect(args[args.indexOf("--memory") + 1]).toBe("6144m");
+  expect(args[args.indexOf("--memory-swap") + 1]).toBe("6144m");
+  expect(args).toContain("--oci-worker-snapshotter=auto");
+  expect(() => deploymentSettings({ env: { BUILDKIT_MEMORY_MIB: "8192" } })).toThrow();
+  vi.stubEnv("BUILDKIT_MEMORY_MIB", "65536");
+  expect(() => buildkitMemoryMiB()).toThrow(/4096/);
+});
 
 it("distinguishes a frontend crash before project execution from project and memory failures", () => {
   const frontend = "#1 resolve frontend\n#2 extract frontend\nerror: failed to solve: exit code: 139\n";
@@ -20,7 +40,17 @@ it("preserves Railpack dependencies, caches, inputs, assets and deployment while
   const result = finalizeRailpackPlan(plan, "npm test");
   expect(result).toMatchObject({ caches: plan.caches, secrets: plan.secrets, exclude: plan.exclude, deploy: plan.deploy });
   expect(result.steps[0]!.commands).toEqual([{ cmd: "npm install" }]);
-  expect(result.steps[1]).toMatchObject({ inputs: [{ local: true }], assets: { config: "data" }, commands: [{ cmd: "npm test" }] });
+  expect(result.steps[1]).toMatchObject({ inputs: [{ local: true }], assets: { config: "data" }, commands: [{ cmd: "env NODE_ENV=test VITEST_MAX_WORKERS=1 npm test" }] });
+});
+
+it("runs the repository test setup before tests in noninteractive CI mode", () => {
+  const result = finalizeRailpackPlan({ steps: [{ name: "build", commands: [{ cmd: "pnpm build" }] }], deploy: {} },
+    "pnpm test", 8080, "pnpm run test:browser:install");
+  expect(result.steps[0]).toMatchObject({ variables: { CI: "true" }, commands: [
+    { cmd: "pnpm build" }, { cmd: "env NODE_ENV=test pnpm run test:browser:install" }, { cmd: "env NODE_ENV=test VITEST_MAX_WORKERS=1 pnpm test" },
+  ] });
+  const noTests = finalizeRailpackPlan({ steps: [{ name: "build", commands: [] }], deploy: {} }, false, 8080, "pnpm run test:browser:install");
+  expect(noTests.steps[0]!.commands).toEqual([]);
 });
 
 it("uses nonprivileged per-job BuildKit without host mounts, sockets, ports or weakened PID sandbox", () => {

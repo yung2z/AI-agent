@@ -84,7 +84,7 @@ export async function runDeploymentCommand(source: string, options: DeployComman
     ...(options.appDirectory ? { appDirectory: options.appDirectory } : {}), ...(options.testCommand ? { testCommand: options.testCommand } : {}),
     ...(options.kind ? { kind: options.kind } : {}), ...(options.staticDirectory ? { staticDirectory: options.staticDirectory } : {}),
     ...(options.hosting ? { staticHosting: options.hosting } : {}),
-    ...(options.botMode ? { bot: { mode: options.botMode } } : {}),
+    ...(options.botMode ? { bot: { ...(input.bot && typeof input.bot === "object" ? input.bot : {}), mode: options.botMode } } : {}),
     ...(options.keepWarm ? { keepWarm: true } : {}), ...(spending ? { budget: spending } : {}) }); }
   catch { throw new Error("Недопустимые настройки: проверьте порт, профиль, имена переменных и публичные buildEnv."); }
   if (options.botTokenFile) {

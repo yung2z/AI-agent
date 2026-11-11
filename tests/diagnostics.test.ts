@@ -14,6 +14,18 @@ it("preserves the controller's timeout evidence separately from untrusted build 
   expect(evidence.process).toEqual({ timedOut: true, exitCode: null });
 });
 
+it("reports a verified builder memory failure without inferring OOM from exit code 137 alone", async () => {
+  const directory = await mkdtemp(path.join(tmpdir(), "agent-build-memory-"));
+  try {
+    const failure = new ProcessExecutionError("Build exited", false, 137);
+    const before = await diagnosticEvidence(directory, "build", 1, JSON.parse(planningInput).analysis, deploymentSettings(), failure);
+    expect(before.buildResources).toBeUndefined();
+    await writeFile(path.join(directory, "build-resources.json"), JSON.stringify({ memoryLimitMiB: 4096, oomKilled: true }));
+    const evidence = await diagnosticEvidence(directory, "build", 1, JSON.parse(planningInput).analysis, deploymentSettings(), failure);
+    expect(evidence.buildResources).toEqual({ memoryLimitMiB: 4096, oomKilled: true });
+  } finally { await rm(directory, { recursive: true, force: true }); }
+});
+
 it('keeps the actual project failure when builder daemon logs are verbose',async()=>{
   const directory=await mkdtemp(path.join(tmpdir(),'agent-log-priority-'));
   try{
