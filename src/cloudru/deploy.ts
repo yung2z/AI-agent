@@ -51,8 +51,9 @@ export class CloudruPublisher implements CloudPublisher {
         throw new Error("Cloud.ru: HTTP 499. Операция отменена или сервис недоступен.");
       }
       if (!response.ok) { await response.body?.cancel(); throw new Error(`Cloud.ru: HTTP ${response.status}. Проверьте права, квоты и доступную конфигурацию.`); }
-      if (response.status === 204) return null;
-      return JSON.parse(await readLimitedBody(response)) as unknown;
+      if (response.status === 204 || !response.body) return null;
+      const body = await readLimitedBody(response);
+      return body.trim() ? JSON.parse(body) as unknown : null;
     } catch (error) {
       if (error instanceof Error && error.message.startsWith("Cloud.ru: HTTP")) throw error;
       throw new Error("Cloud.ru: ошибка соединения, отмена или недопустимый ответ API.");
@@ -77,7 +78,23 @@ export class CloudruPublisher implements CloudPublisher {
   async create(name: string, image: string, jobId: string, signal: AbortSignal, settings?: DeploymentSettings): Promise<void> {
     const existing = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
     if (existing) throw new Error("Сервис с таким именем уже существует; обновление запрещено.");
-    await this.api("POST", "/v2/containers/", signal, containerPayload(this.config, name, image, jobId, settings));
+    const payload = containerPayload(this.config, name, image, jobId, settings);
+    for (let attempt = 0; ; attempt++) {
+      try { await this.api("POST", "/v2/containers/", signal, payload); return; }
+      catch (error) {
+        signal.throwIfAborted();
+        if (!(error instanceof Error) || !/HTTP (429|50[0234])\.|ошибка соединения/.test(error.message)) throw error;
+        const found = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
+        if (found) {
+          const owned = AppSchema.parse(found);
+          if (owned.name !== name || owned.description !== `deploy-agent-job:${jobId}` ||
+            owned.template && !owned.template.containers.some(container => container.image === image))
+            throw new Error("Результат создания не совпадает с подтверждённым приложением.");
+          return;
+        }
+        if (attempt >= 1) throw error;
+      }
+    }
   }
   async update(name: string, image: string, ownerId: string, revisionId: string, signal: AbortSignal, settings: DeploymentSettings): Promise<void> {
     const existing = AppSchema.parse(await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal));

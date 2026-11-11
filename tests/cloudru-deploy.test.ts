@@ -31,6 +31,20 @@ it("does not overwrite an existing service", async () => {
   expect(mock).toHaveBeenCalledTimes(2);
 });
 
+it("reconciles an owned service after the create response is lost", async () => {
+  const mock = vi.fn().mockResolvedValueOnce(json({ access_token: "token" })).mockResolvedValueOnce(json({}, 404))
+    .mockRejectedValueOnce(new Error("connection reset")).mockResolvedValueOnce(json({ ...app, template: { containers: [{ image }] } }));
+  vi.stubGlobal("fetch", mock);
+  await expect(new CloudruPublisher(config).create(name, image, job, AbortSignal.timeout(5000))).resolves.toBeUndefined();
+  expect(mock.mock.calls.filter(([, options]) => options.method === "POST")).toHaveLength(2);
+});
+
+it("accepts a successful empty create response", async () => {
+  vi.stubGlobal("fetch", vi.fn().mockResolvedValueOnce(json({ access_token: "token" })).mockResolvedValueOnce(json({}, 404))
+    .mockResolvedValueOnce(new Response(null, { status: 202 })));
+  await expect(new CloudruPublisher(config).create(name, image, job, AbortSignal.timeout(5000))).resolves.toBeUndefined();
+});
+
 it("deletes only a service belonging to this job", async () => {
   const mock = vi.fn().mockResolvedValueOnce(json({ access_token: "token" }))
     .mockResolvedValueOnce(json({ ...app, description: "someone else's service" }));
