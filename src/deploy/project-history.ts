@@ -34,10 +34,11 @@ export async function saveProjectSnapshot(directory: string, source: string, ana
   }
   await writeFile(path.join(directory, "project.json"), JSON.stringify({ savedAt: new Date().toISOString(), analysis, applicationPlan: applicationPlan ?? null,
     dependencyEvidence: dependencyEvidence ?? null, manifests, declaredDependencies: dependencies,
-    configuration: { kind: settings.kind, appDirectory: settings.appDirectory, port: settings.port, healthPath: settings.healthPath,
+    configuration: { kind: settings.kind, appDirectory: settings.appDirectory, staticDirectory: settings.staticDirectory,
+      staticHosting: settings.staticHosting, port: settings.port, healthPath: settings.healthPath,
       profile: settings.profile, keepWarm: settings.keepWarm, purpose: settings.purpose, customStart: Boolean(settings.startCommand), customTests: Boolean(settings.testCommand),
       runtimeVariableNames: Object.keys(settings.env), buildVariableNames: Object.keys(settings.buildEnv),
-      runtimeVersionOverrides:settings.runtimeVersions,
+      runtimeVersionOverrides:settings.runtimeVersions, budget: settings.budget ?? null,
       ...(settings.database?{database:{mode:settings.database.mode,connectionVariable:settings.database.connectionVariable,hasMigrationCommand:Boolean(settings.database.migrationCommand)}}:{}) }, monthlyBudgetRub: budget ?? null,
   }, null, 2), { mode: 0o600 });
 }

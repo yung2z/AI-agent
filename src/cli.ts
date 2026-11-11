@@ -14,6 +14,13 @@ import { resumeManagedDeployment } from "./deploy/managed-resume.js";
 import { localComposeStatus, cleanupLocalCompose } from "./deploy/compose-local.js";
 import { localKubernetesStatus, stopLocalKubernetes } from "./deploy/kubernetes-local.js";
 import { managedKubernetesStatus } from "./deploy/kubernetes-cloud.js";
+import { runUpdateCommand } from "./ui/update-command.js";
+import { recoverUpdate } from "./deploy/update-recovery.js";
+import { buildCiArtifacts, ciWorkflow } from "./deploy/ci-artifacts.js";
+import { writeFile } from "node:fs/promises";
+import { resolveDeployment } from "./deploy/deployment-spec.js";
+import { confirm, isCancel } from "@clack/prompts";
+import { watchDeployment } from "./deploy/watch.js";
 
 interface ProjectOptions {
   railpackPath?: string;
@@ -41,6 +48,79 @@ export function createProgram(): Command {
 
   program.configureHelp({ styleDescriptionText: (message) => hint(message, process.stdout) });
   program.action(runInteractive);
+  program.command("watch").argument("<deployment>", "URL или UUID размещённого приложения")
+    .option("--auto-update", "Автоматически обновлять новые коммиты с сохранённым бюджетом")
+    .option("--rollback-on-failure", "Возвращать предыдущую версию после повторных ошибок доступности")
+    .option("--interval <seconds>", "Период проверки, от 15 секунд", "60")
+    .option("--alert-webhook <url>", "HTTPS webhook для уведомлений")
+    .option("--once", "Выполнить одну проверку и завершиться")
+    .description("Наблюдать за приложением и сохранять уведомления об ошибках")
+    .action(async (reference, options) => {
+      const controller = new AbortController();
+      const stop = () => controller.abort();
+      process.once("SIGINT", stop); process.once("SIGTERM", stop);
+      try { await watchDeployment(reference, { autoUpdate: options.autoUpdate, rollbackOnFailure: options.rollbackOnFailure,
+        intervalSeconds: Number(options.interval), once: options.once, alertWebhook: options.alertWebhook, signal: controller.signal }); }
+      catch (error) { if (!controller.signal.aborted) throw error; }
+      finally { process.removeListener("SIGINT", stop); process.removeListener("SIGTERM", stop); }
+    });
+  const ci = program.command("ci").description("Сборки desktop, mobile и CLI с выдачей артефактов");
+  ci.command("build").argument("<repository>", "GitHub URL или локальная папка")
+    .requiredOption("--artifact <path>", "Путь результата внутри образа, например /app/dist или /app/out")
+    .option("--dockerfile <path>", "Существующий Dockerfile сборки")
+    .option("--image <image>", "Базовый Linux-образ собственного CI-шага")
+    .option("--command <command>", "Команда собственного CI-шага внутри контейнера")
+    .option("--output-dir <path>", "Новый каталог для готовых файлов")
+    .action(async (repository, options) => {
+      console.log(JSON.stringify(await buildCiArtifacts(repository, { artifact: options.artifact,
+        ...(options.outputDir ? { outputDirectory: options.outputDir } : {}), ...(options.dockerfile ? { dockerfile: options.dockerfile } : {}),
+        ...(options.image ? { image: options.image } : {}), ...(options.command ? { command: options.command } : {}),
+        progress: message => console.error(hint(`[ci] ${message}`)) }), null, 2));
+    });
+  ci.command("workflow").requiredOption("--artifact <path>", "Путь результата внутри сборочного образа")
+    .option("--image <image>", "Базовый Linux-образ CI")
+    .option("--command <command>", "Команда сборки внутри образа")
+    .option("--agent-ref <ref>", "Опубликованная версия deployment-agent")
+    .option("--agent-repository <owner/name>", "Репозиторий deployment-agent")
+    .option("--application-repository <owner/name>", "Другой репозиторий собираемого приложения")
+    .option("--application-ref <ref>", "Ветка, тег или коммит собираемого приложения")
+    .option("--output <path>", "Сохранить workflow в новый файл")
+    .action(async options => {
+      const workflow = ciWorkflow(options);
+      if (options.output) { await writeFile(options.output, workflow, { flag: "wx" }); console.log(`Workflow сохранён ${options.output}`); }
+      else console.log(workflow);
+    });
+  program.command("update-recover").argument("<jobId>", "UUID прерванного обновления")
+    .description("Восстановить предыдущую версию после прерванного обновления")
+    .action(async (jobId: string) => { await recoverUpdate(jobId); console.log("Предыдущая версия восстановлена и проверена."); });
+  program.command("rollback").argument("<deployment>", "URL или UUID приложения")
+    .option("--yes", "Восстановить предыдущую версию и её настройки")
+    .description("Вернуть предыдущую рабочую версию приложения, сохранив данные")
+    .action(async (reference, options) => {
+      const current = await resolveDeployment(reference);
+      if (!current.job.previousJobId) throw new Error("У приложения ещё нет предыдущей версии.");
+      if (!options.yes) {
+        if (!process.stdin.isTTY) throw new Error("Подтвердите откат параметром --yes.");
+        const choice = await confirm({ message: "Восстановить предыдущую версию и её настройки размещения? Данные БД сохраняются.", initialValue: false });
+        if (isCancel(choice) || !choice) return;
+      }
+      await recoverUpdate(current.job.id, true);
+      console.log("Предыдущая версия восстановлена и проверена.");
+    });
+  program.command("update")
+    .argument("<deployment>", "Ссылка приложения или UUID деплоя")
+    .option("--yes", "Подтвердить обновление по показанной смете")
+    .option("--budget <rub>", "Бюджет размещения, число или текст с суммой и сроком")
+    .option("--budget-days <days>", "Срок бюджета в днях")
+    .option("--budget-file <path>", "Текстовая смета TXT, MD или JSON")
+    .option("--advanced", "Показать технические параметры")
+    .option("--no-llm", "Отключить рекомендации модели")
+    .option("--settings-file <file>", "Уточнённые настройки и runtime-переменные приложения")
+    .option("--runtime-env-file <file>", "Обновлённые runtime-переменные нескольких сервисов")
+    .option("--service <name>", "Входной сервис Compose-приложения")
+    .option("--port <number>", "Обновлённый внутренний порт входного сервиса")
+    .description("Получить изменения из исходного репозитория и обновить приложение")
+    .action((reference: string, options: DeployCommandOptions) => runUpdateCommand(reference, options));
   program.command("history")
     .argument("[project]", "Имя проекта, ключ проекта или UUID деплоя")
     .option("--json", "Вывести сохранённые сведения в JSON")
@@ -112,7 +192,9 @@ export function createProgram(): Command {
     .option("--runtime-env-file <file>", "JSON с runtime-переменными по именам сервисов")
     .option("--resume <jobId>", "Продолжить облачное Kubernetes-задание с тем же снимком проекта")
     .option("--advanced", "Показать порты, команды, ресурсы и подробную диагностику")
-    .option("--budget <rub>", "Ваш месячный бюджет размещения в рублях")
+    .option("--budget <rub>", "Бюджет размещения. Число за месяц или текст с суммой и сроком")
+    .option("--budget-days <days>", "Срок бюджета в днях для числового --budget")
+    .option("--budget-file <path>", "Текстовая смета TXT, MD или JSON")
     .argument("[repository]", "Локальная папка или публичный GitHub URL")
     .option("--entrypoint <file>", "Относительный путь к JS-файлу запуска")
     .option("--health-path <path>", "HTTP-путь проверки приложения, по умолчанию /")
@@ -127,6 +209,8 @@ export function createProgram(): Command {
     .option("--settings-file <path>", "JSON с port, profile, env и публичными buildEnv; не добавляйте в Git")
     .option("--kind <type>", "Тип приложения: frontend, backend или auto")
     .option("--static-directory <path>", "Каталог статики для frontend, по умолчанию dist")
+    .option("--hosting <type>", "Размещение статического frontend: s3 или container")
+    .option("--bot-mode <mode>", "Telegram-бот: webhook или polling")
     .option("--keep-warm", "Держать 1 экземпляр постоянно; оплачивается и без запросов")
     .option("--json", "Печатать итоговый результат в JSON")
     .description("Собрать проект и получить ссылку на приложение")

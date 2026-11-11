@@ -20,7 +20,7 @@ export function estimateInfrastructure(input:InfrastructureConfig, computeInput:
   includePostgres:boolean, hours=744):InfrastructureEstimate {
   const config=InfrastructureConfigSchema.parse(input),compute=assertInfrastructureTariff(computeInput);
   if (compute.source!==INFRASTRUCTURE_PRICE_SOURCES.compute) throw new Error('Нужен тариф Compute.');
-  if (!Number.isSafeInteger(hours)||hours<1||hours>744) throw new Error('Недопустимый период сметы.');
+  if (!Number.isSafeInteger(hours)||hours<1||hours>8784) throw new Error('Недопустимый период сметы.');
   const name = config.vm.cpuGuarantee==='100' ? `Виртуальная машина ${config.vm.cpu}vCPU/${config.vm.memoryGiB}GB RAM`
     : `Виртуальная машина с гарантированной долей vCPU ${config.vm.cpuGuarantee}% ${config.vm.cpu}vCPU/${config.vm.memoryGiB}GB RAM`;
   const cost=(label:string,sku:string,quantity:number,unit:'шт.'|'ГБ'='шт.')=>({name:label,kopecks:infrastructureLineCost(compute,sku,unit,quantity,hours)});

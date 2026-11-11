@@ -31,12 +31,12 @@ export function createGigaChatRequester(config: GigaChatConfig) {
   let token: z.infer<typeof TokenSchema> | undefined;
   let pendingToken: Promise<z.infer<typeof TokenSchema>> | undefined;
 
-  function post(url: string, headers: Record<string, string>, body: string): Promise<unknown> {
+  function post(url: string, headers: Record<string, string>, body: string, timeoutMs = 30_000): Promise<unknown> {
     return new Promise((resolve, reject) => {
       const req = request(url, {
         method: "POST", rejectUnauthorized: true,
         ...(ca ? { ca } : {}),
-        signal: AbortSignal.any([AbortSignal.timeout(30_000), ...(llmRequestSignal() ? [llmRequestSignal()!] : [])]),
+        signal: AbortSignal.any([AbortSignal.timeout(timeoutMs), ...(llmRequestSignal() ? [llmRequestSignal()!] : [])]),
         headers: { Accept: "application/json", ...headers },
       }, (res) => {
         if (!res.statusCode || res.statusCode < 200 || res.statusCode >= 300) {
@@ -79,17 +79,18 @@ export function createGigaChatRequester(config: GigaChatConfig) {
     return pendingToken;
   }
 
-  return async function requestText(system: string, input: string): Promise<string> {
+  return async function requestText(system: string, input: string, timeoutMs = 30_000, responseSchema?: Record<string, unknown>): Promise<string> {
     try {
       const body = JSON.stringify({
         model: config.model, max_tokens: 2000, stream: false,
+        ...(responseSchema ? { response_format: { type: "json_schema", schema: responseSchema, strict: true } } : {}),
         messages: [{ role: "system", content: system }, { role: "user", content: input }],
       });
       async function complete() {
         const current = await getToken();
         return post(`${config.baseURL.replace(/\/+$/, "")}/chat/completions`, {
           Authorization: `Bearer ${current.access_token}`, "Content-Type": "application/json",
-        }, body);
+        }, body, timeoutMs);
       }
       let response;
       try { response = await complete(); }
@@ -120,7 +121,7 @@ export function createGigaChatRequester(config: GigaChatConfig) {
         throw new SafeModelError(`GigaChat: HTTP ${error.status} — ${hints[error.status] ?? "Ошибка API. Повторите позже."}`);
       }
       if (error instanceof Error && error.name === "AbortError") {
-        throw new SafeModelError("GigaChat: истекло время ожидания ответа (30 секунд).");
+        throw new SafeModelError(`GigaChat: истекло время ожидания ответа (${timeoutMs / 1000} секунд).`);
       }
       if (error instanceof z.ZodError) {
         throw new SafeModelError("GigaChat: неожиданный формат ответа API.");

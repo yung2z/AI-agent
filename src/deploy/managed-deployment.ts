@@ -14,8 +14,10 @@ import { healthyVm, isPublicAddress } from "./health.js";
 import type { DeploymentSettings } from "./settings.js";
 import { fetchPriceCatalog, chargeKopecks } from "../cloudru/pricing.js";
 import { loadDeploymentPolicy } from "../security/deployment-policy.js";
+import { assertPeriodBudget } from "./user-budget.js";
 
 export interface ManagedReview { jobId:string; projectId:string; subnetId:string; databaseMode:'existing'|'managed';
+  periodHours?:number; periodKopecks?:number;
   monthlyKopecks:number; oneTimeKopecks:number; lines:{name:string;kopecks:number}[]; assumptions:string[]; planDigest:string; migrationCommand?:string }
 export async function deployManagedApplication(input:{jobId:string;directory:string;config:CloudruConfig;settings:DeploymentSettings;
   image:string;snapshotHash:string;monthlyBudgetRub?:number;signal:AbortSignal;
@@ -35,12 +37,17 @@ export async function deployManagedApplication(input:{jobId:string;directory:str
   const total=infrastructure.totalKopecks+registryStorage;
   const maximum=Math.min(owner.maxMonthlyRub,policy.maxMonthlyInfrastructureRub,input.monthlyBudgetRub??Infinity);
   if(total+registryPull>maximum*100)throw new Error('VM и база превышают утверждённый месячный бюджет.');
+  const periodHours = settings.budget?.periodHours ?? 744;
+  const period = estimateInfrastructure(owner,tariffs.compute,tariffs.postgres,managed,periodHours);
+  const periodRegistryStorage = chargeKopecks(registry.registryPremium.nanoRubles,512n*BigInt(periodHours),1024n);
+  const periodTotal = period.totalKopecks + periodRegistryStorage;
+  assertPeriodBudget(periodTotal + registryPull, settings.budget);
   const registryIdentity=(catalog:typeof registry)=>[catalog.registryPremium,catalog.registryEgress].map(({nanoRubles,unit,source,version,effectiveAt})=>({nanoRubles,unit,source,version,effectiveAt}));
   const authorization={owner,policy,infrastructure,registry:registryIdentity(registry),registryPull,snapshotHash:input.snapshotHash,image:input.image,
     settings,jobId:input.jobId,projectId:config.projectId,monthlyBudgetRub:input.monthlyBudgetRub};
   const digest=createHash('sha256').update(JSON.stringify(authorization)).digest('hex');
   const review:ManagedReview={jobId:input.jobId,projectId:config.projectId,subnetId:owner.vm.subnetId,databaseMode:settings.database.mode,
-    monthlyKopecks:total,oneTimeKopecks:registryPull,lines:[...infrastructure.lines,{name:'Хранение образа',kopecks:registryStorage}],
+    monthlyKopecks:total,oneTimeKopecks:registryPull,periodHours,periodKopecks:periodTotal,lines:[...period.lines,{name:'Хранение образа',kopecks:periodRegistryStorage}],
     assumptions:infrastructure.assumptions,planDigest:digest,...(settings.database.migrationCommand?{migrationCommand:settings.database.migrationCommand}:{})};
   await writeFile(path.join(input.directory,'infrastructure-review.json'),JSON.stringify(review,null,2),{mode:0o600});
   if(!await input.approve(review,signal))return {status:'cancelled' as const};

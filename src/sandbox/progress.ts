@@ -26,7 +26,8 @@ export function buildProgressMessage(line: string, planCommands?: ReadonlyMap<st
 export function railpackProgressMessages(plan: { steps: { name: string; commands?: Record<string, unknown>[] | undefined }[] }): Map<string, string> {
   const messages = new Map<string, string>();
   for (const step of plan.steps) for (const command of step.commands ?? []) {
-    const message = command.customName === "run project tests" ? "Запускаем тесты проекта"
+    const message = command.customName === "prepare project tests" ? "Подготавливаем окружение тестов проекта"
+      : command.customName === "run project tests" ? "Запускаем тесты проекта"
       : step.name === "install" ? "Устанавливаем зависимости проекта"
       : step.name.startsWith("packages:") ? "Подготавливаем образы и инструменты сборки"
       : "Выполняем сборку проекта";

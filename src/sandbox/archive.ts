@@ -14,7 +14,7 @@ export function safeRelativePath(name: string): string {
   return parts.join("/");
 }
 export function excludedSource(name: string, dependencies = true): boolean {
-  return name.split("/").some((part) => [".git", ".deploy-agent", ".ssh", ".aws", "coverage", "__pycache__", ".pytest_cache", ...(dependencies ? ["node_modules", ".venv", "venv"] : [])].includes(part)
+  return name.split("/").some((part) => [".git", ".deploy-agent", ".agents", ".claude", ".codex", ".ssh", ".aws", "coverage", "__pycache__", ".pytest_cache", ...(dependencies ? ["node_modules", ".venv", "venv"] : [])].includes(part)
     || /^\.env(?:\.|$)/i.test(part) || /^(?:\.npmrc|\.yarnrc.*|id_rsa|id_ed25519)$/i.test(part)
     || /\.(?:key|pem|p12|pfx)$/i.test(part));
 }
@@ -24,6 +24,8 @@ export async function extractArchive(archive: string, destination: string, optio
   maxBytes: number; gzip?: boolean; stripRoot?: boolean; source?: boolean;
   executablePaths?: Set<string>;
   sourcePaths?: ReadonlySet<string>;
+  maxFileBytes?: number;
+  allowNative?: boolean;
 }): Promise<void> {
   await mkdir(destination, { recursive: true, mode: 0o700 });
   const extract = tar.extract();
@@ -41,9 +43,9 @@ export async function extractArchive(archive: string, destination: string, optio
         if (!name && header.type === "directory") { stream.resume(); next(); return; }
       }
       if (options.source && options.sourcePaths && ![...options.sourcePaths].some(selected => selected === name || selected.startsWith(`${name}/`))) { stream.resume(); next(); return; }
-      if (!name || !["file", "directory"].includes(header.type ?? "")) throw new Error("Ссылки и специальные файлы в архиве запрещены.");
       if (options.source && excludedSource(name)) { stream.resume(); next(); return; }
-      if (!options.source && (excludedSource(name, false) || /\.node$/i.test(name))) {
+      if (!name || !["file", "directory"].includes(header.type ?? "")) throw new Error("Ссылки и специальные файлы в архиве запрещены.");
+      if (!options.source && (excludedSource(name, false) || !options.allowNative && /\.node$/i.test(name))) {
         throw new Error("Артефакт содержит запрещённый файл или нативную зависимость.");
       }
       const key = name.toLowerCase();
@@ -52,9 +54,9 @@ export async function extractArchive(archive: string, destination: string, optio
       const target = path.join(destination, ...name.split("/"));
       if (header.type === "directory") { await mkdir(target, { recursive: true }); stream.resume(); next(); return; }
       bytes += header.size ?? 0;
-      if ((header.size ?? 0) > 16 * 1024 * 1024 || bytes > options.maxBytes) throw new Error("Архив превышает лимит размера.");
+      if ((header.size ?? 0) > (options.maxFileBytes ?? 16 * 1024 * 1024) || bytes > options.maxBytes) throw new Error("Архив превышает лимит размера.");
       await mkdir(path.dirname(target), { recursive: true });
-      await pipeline(stream, createWriteStream(target, { flags: "wx", mode: 0o644 }));
+      await pipeline(stream, createWriteStream(target, { flags: "wx", mode: options.allowNative && ((header.mode ?? 0) & 0o111) ? 0o755 : 0o644 }));
       if (options.source && ((header.mode ?? 0) & 0o111)) options.executablePaths?.add(name);
       next();
     })().catch((error: Error) => extract.destroy(error));

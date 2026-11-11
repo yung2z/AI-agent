@@ -1,0 +1,7 @@
+{
+  "name": "deployment-agent-telegram-webhook-example",
+  "private": true,
+  "type": "module",
+  "engines": { "node": "22.23.4" },
+  "scripts": { "start": "node app.mjs", "test": "node --test app.test.mjs" }
+}

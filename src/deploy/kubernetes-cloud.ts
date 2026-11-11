@@ -13,7 +13,7 @@ import { removeRegistryArtifact, publishDockerImage } from "../cloudru/registry.
 import { inspectRuntimeIdentity, type RuntimeIdentity } from "../sandbox/runtime-identity.js";
 import { runProcess } from "../sandbox/process.js";
 import { trackProgress } from "../sandbox/progress.js";
-import { JOBS_ROOT, JobSchema, saveJob, writeJournal } from "./jobs.js";
+import { JOBS_ROOT, JobSchema, loadJobs, saveJob, writeJournal } from "./jobs.js";
 import { renderKubernetesPlan } from "./kubernetes-plan.js";
 import type { LocalKubernetesInput } from "./kubernetes-local.js";
 import { prepareKubernetesDeployment, sameKubernetesProject, type KubernetesPreparation } from "./kubernetes-cost.js";
@@ -22,12 +22,17 @@ import { redactDiagnosticLog } from "./diagnostics.js";
 import { deploymentSettings } from "./settings.js";
 
 const StateSchema = z.strictObject({ jobId: z.uuid(), projectId: z.uuid(), registry: z.string(),
+  clusterOwnership: z.enum(["created", "existing"]).default("created"),
+  workerPoolAttempted: z.boolean().default(false),
+  apiNetwork: z.enum(["NETWORK_TYPE_PUBLIC", "NETWORK_TYPE_PRIVATE"]).optional(),
+  apiTunnelPort: z.number().int().min(1025).max(65535).optional(),
   clusterAttempted: z.boolean(), clusterId: z.uuid().optional(), namespaceAttempted: z.boolean(),
   clusterVerified: z.boolean().default(false),
   creationOperationId: z.string().regex(/^[a-zA-Z0-9_-]{1,128}$/).optional(),
   runtimeDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
+  ownerDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   images: z.record(z.string(), z.string()).default({}),
-  artifactIds: z.array(z.uuid()).max(12), expiresAt: z.number().optional(), hasPersistentData: z.boolean().default(true) });
+  artifactIds: z.array(z.uuid()).max(120), expiresAt: z.number().optional(), hasPersistentData: z.boolean().default(true) });
 type KubernetesState = z.infer<typeof StateSchema>;
 
 async function protectFile(filename: string, signal: AbortSignal): Promise<void> {
@@ -36,7 +41,8 @@ async function protectFile(filename: string, signal: AbortSignal): Promise<void>
 }
 
 /** Rebuild provider data as a fixed kubeconfig. Never execute commands from a received kubeconfig. */
-export function trustedKubeConfig(raw: string, cluster: ManagedCluster, tokenFile: string): unknown {
+export function trustedKubeConfig(raw: string, cluster: ManagedCluster, tokenFile: string,
+  access: { apiNetwork?: "NETWORK_TYPE_PUBLIC" | "NETWORK_TYPE_PRIVATE" | undefined; apiTunnelPort?: number | undefined } = {}): unknown {
   const document = parseDocument(raw, { uniqueKeys: true });
   if (document.errors.length) throw new Error("Cloud.ru вернул некорректный kubeconfig.");
   const parsed = z.object({ clusters: z.array(z.object({ cluster: z.object({ server: z.string(), "certificate-authority-data": z.string().min(1).max(128000),
@@ -44,19 +50,25 @@ export function trustedKubeConfig(raw: string, cluster: ManagedCluster, tokenFil
   const connection = parsed.clusters[0]!.cluster;
   const url = new URL(connection.server);
   if (url.protocol !== "https:" || url.username || url.password || url.search || url.hash || url.pathname !== "/" ||
-    !cluster.networkConfiguration?.cpEndpoints.some(endpoint => endpoint.network === "NETWORK_TYPE_PUBLIC" && new URL(endpoint.address).href === url.href))
-    throw new Error("Адрес kubeconfig не совпадает с публичным адресом созданного кластера.");
+    !cluster.networkConfiguration?.cpEndpoints.some(endpoint => endpoint.network === (access.apiNetwork ?? "NETWORK_TYPE_PUBLIC") && new URL(endpoint.address).href === url.href))
+    throw new Error("Адрес kubeconfig не совпадает с подтверждённым адресом кластера.");
+  if (access.apiTunnelPort !== undefined) {
+    z.number().int().min(1025).max(65535).parse(access.apiTunnelPort);
+    if (access.apiNetwork !== "NETWORK_TYPE_PRIVATE") throw new Error("Туннель разрешён только для частного API.");
+    Object.assign(connection, { server: `https://127.0.0.1:${access.apiTunnelPort}`, "tls-server-name": url.hostname });
+  }
   return { apiVersion: "v1", kind: "Config", clusters: [{ name: "owned", cluster: connection }],
     users: [{ name: "controller", user: { tokenFile } }], contexts: [{ name: "owned", context: { cluster: "owned", user: "controller" } }], "current-context": "owned" };
 }
 
-export async function openManagedKubernetesSession(config: CloudruConfig, api: ManagedKubernetes, cluster: ManagedCluster, directory: string, signal: AbortSignal, sensitiveValues: string[] = []) {
+export async function openManagedKubernetesSession(config: CloudruConfig, api: ManagedKubernetes, cluster: ManagedCluster, directory: string, signal: AbortSignal, sensitiveValues: string[] = [],
+  access: { apiNetwork?: "NETWORK_TYPE_PUBLIC" | "NETWORK_TYPE_PRIVATE" | undefined; apiTunnelPort?: number | undefined } = {}) {
   const suffix = randomUUID(), filename = path.join(directory, `kubeconfig-${suffix}`), tokenFile = path.join(directory, `kube-token-${suffix}`);
   const auth = new InfrastructureApi(config, "mk8s");
   try {
     await writeFile(tokenFile, await auth.accessToken(signal), { mode: 0o600, flag: "wx" });
     await protectFile(tokenFile, signal);
-    await writeFile(filename, JSON.stringify(trustedKubeConfig(await api.kubeConfig(cluster, signal), cluster, tokenFile)), { mode: 0o600, flag: "wx" });
+    await writeFile(filename, JSON.stringify(trustedKubeConfig(await api.kubeConfig(cluster, signal, access.apiNetwork), cluster, tokenFile, access)), { mode: 0o600, flag: "wx" });
     await protectFile(filename, signal);
   } catch (error) { await rm(filename, { force: true }); await rm(tokenFile, { force: true }); throw error; }
   return {
@@ -105,55 +117,45 @@ export async function startManagedKubernetes(input: LocalKubernetesInput, prepar
   z.uuid().parse(id);
   const filename = path.join(directory, "kubernetes-state.json");
   const previous = await readFile(filename, "utf8").catch((error: NodeJS.ErrnoException) => { if (error.code === "ENOENT") return undefined; throw error; });
-  const state: KubernetesState = previous ? StateSchema.parse(JSON.parse(previous)) : { jobId: id, projectId: config.projectId, registry: config.registry, clusterAttempted: false,
+  if (input.updating && !previous) throw new Error("Не сохранён журнал исходного Kubernetes-кластера.");
+  const state: KubernetesState = StateSchema.parse(previous ? JSON.parse(previous) : { jobId: id, projectId: config.projectId, registry: config.registry, clusterAttempted: false,
+    clusterOwnership: owner.existingClusterId ? "existing" : "created", clusterId: owner.existingClusterId,
+    apiNetwork: owner.apiNetwork, apiTunnelPort: owner.apiTunnelPort,
     namespaceAttempted: false, clusterVerified: false, artifactIds: [], images: {}, hasPersistentData: plan.volumes.length > 0,
-    ...(owner.testHours ? { expiresAt: Date.now() + owner.testHours * 3600000 } : {}) };
+    ...(owner.testHours ? { expiresAt: Date.now() + preparation.planned.hours * 3600000 } : {}) });
   if (state.jobId !== id) throw new Error("Журнал продолжения принадлежит другому заданию.");
+  if (state.clusterOwnership !== (owner.existingClusterId ? "existing" : "created") ||
+    owner.existingClusterId && state.clusterId !== owner.existingClusterId)
+    throw new Error("Способ подключения к кластеру изменился относительно исходного задания.");
   sameKubernetesProject(config, state.projectId, state.registry);
+  const ownerDigest = createHash("sha256").update(JSON.stringify(owner)).digest("hex");
+  if (input.updating && state.ownerDigest && state.ownerDigest !== ownerDigest) throw new Error("Восстановите исходные настройки ресурсов Kubernetes перед обновлением.");
+  state.ownerDigest = ownerDigest;
   if (state.expiresAt && state.expiresAt <= Date.now()) throw new Error("Тестовое окно завершено. Выполните очистку кластера.");
   const runtimeDigest = createHash("sha256").update(JSON.stringify({ plan, environments: input.environments, images: input.images, owner })).digest("hex");
-  if (state.runtimeDigest && state.runtimeDigest !== runtimeDigest || !state.runtimeDigest && state.namespaceAttempted)
+  if (!input.updating && (state.runtimeDigest && state.runtimeDigest !== runtimeDigest || !state.runtimeDigest && state.namespaceAttempted))
     throw new Error("План или секреты изменились. Продолжение существующего приложения требует исходных настроек.");
+  if (input.updating && state.runtimeDigest !== runtimeDigest) state.images = {};
+  state.hasPersistentData ||= plan.volumes.length > 0;
   state.runtimeDigest = runtimeDigest;
   const saveState = () => writeJournal(filename, state);
   await saveState();
+  if (owner.existingClusterId) {
+    const existing = await api.existingCluster(owner.existingClusterId, signal);
+    const probe = await openManagedKubernetesSession(config, api, existing, directory, signal, [], owner);
+    try { await probe.run(["get", "--raw=/version"], undefined, 15000); }
+    finally { await probe.close(); }
+  }
   // Recheck current prices and availability after builds and user deliberation, before spending.
-  const current = await prepareKubernetesDeployment(plan.volumes.length, Object.keys(plan.services).length, undefined, signal);
+  const current = await prepareKubernetesDeployment(preparation.volumeCount ?? plan.volumes.length, preparation.serviceCount ?? Object.keys(plan.services).length, undefined, signal, preparation.budget);
   sameKubernetesProject(current.config, config.projectId, config.registry);
   if (current.digest !== preparation.digest && JSON.stringify(current.planned) !== JSON.stringify(preparation.planned))
     throw new Error("Стоимость Kubernetes изменилась. Запустите деплой снова, чтобы подтвердить новый план.");
   if (JSON.stringify(current.owner) !== JSON.stringify(owner)) throw new Error("Настройки Kubernetes изменились во время сборки.");
-  const identities: Record<string, RuntimeIdentity> = {};
-  const images: Record<string, string> = {};
-  const published = new Map<string, string>();
-  for (const name of Object.keys(plan.services)) {
-    const localImage = input.images[name]!;
-    const size = Number(await runProcess("docker", ["image", "inspect", "--format", "{{.Size}}", localImage], { signal }));
-    if (!Number.isSafeInteger(size) || size <= 0 || size > 1024 ** 3) throw new Error(`Образ ${name} превышает резерв сметы 1 ГБ.`);
-    const identity = await inspectRuntimeIdentity(localImage, input.users[name]!, id, directory, name, signal);
-    if (identity) identities[name] = identity;
-    let digest = published.get(localImage) ?? state.images[name];
-    if (!digest && previous) {
-      const references: unknown = JSON.parse(await runProcess("docker", ["image", "inspect", "--format", "{{json .RepoDigests}}", localImage], { signal }));
-      digest = Array.isArray(references) ? references.find((reference: unknown) => typeof reference === "string" &&
-        state.artifactIds.some(artifactId => reference.startsWith(`${config.registry}/agent-${artifactId}@sha256:`))) : undefined;
-    }
-    if (digest && (!state.artifactIds.some(artifactId => digest!.startsWith(`${config.registry}/agent-${artifactId}@sha256:`)) || !/@sha256:[a-f0-9]{64}$/.test(digest)))
-      throw new Error("Ссылка опубликованного образа не принадлежит заданию.");
-    if (!digest) {
-      const artifactId = randomUUID();
-      state.artifactIds.push(artifactId); await saveState();
-      progress(`Публикуем образ компонента ${name}`);
-      digest = await trackProgress(`Публикуем ${name}`, () => publishDockerImage(localImage, `${config.registry}/agent-${artifactId}:snapshot`, config, directory, signal),
-        ({ elapsedSeconds }) => progress(`Загружаем ${name} в реестр · ${elapsedSeconds} с`));
-      published.set(localImage, digest);
-    }
-    images[name] = digest;
-    published.set(localImage, digest); state.images[name] = digest; await saveState();
-  }
-  const existing = await api.ownedCluster(id, signal);
+  const existing = owner.existingClusterId ? await api.existingCluster(owner.existingClusterId, signal) : await api.ownedCluster(id, signal);
+  if (input.updating && !existing) throw new Error("Исходный кластер не найден. Обновление остановлено.");
   if (existing && state.clusterId && existing.id !== state.clusterId) throw new Error("Идентификатор существующего кластера отличается от журнала.");
-  if (existing) { state.clusterId = existing.id; state.clusterAttempted = true; await saveState(); progress("Продолжаем запуск созданного кластера"); }
+  if (existing) { state.clusterId = existing.id; state.clusterAttempted = state.clusterOwnership === "created"; await saveState(); progress(owner.existingClusterId ? "Подключаем существующий кластер" : "Продолжаем запуск созданного кластера"); }
   else {
     if (state.clusterAttempted) throw new Error("Результат предыдущего создания ещё требует проверки. Повторное создание остановлено.");
     state.clusterAttempted = true; await saveState();
@@ -167,12 +169,14 @@ export async function startManagedKubernetes(input: LocalKubernetesInput, prepar
       throw error;
     }
   }
-  const cluster = await api.waitReady(id, signal, progress, state.creationOperationId);
+  const cluster = owner.existingClusterId ? existing! : await api.waitReady(id, signal, progress, state.creationOperationId);
+  if (cluster.status !== "OBJECT_STATUS_RUNNING") throw new Error("Существующий кластер пока не готов к запуску приложения.");
   if (cluster.id !== state.clusterId) throw new Error("Идентификатор созданного кластера не совпадает с журналом.");
   state.clusterVerified = true; await saveState();
   progress("Создаём рабочие узлы");
-  await api.createWorkers(cluster, owner, signal);
-  const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal, Object.values(input.environments).flatMap(env => Object.values(env)));
+  if (owner.existingClusterId) { state.workerPoolAttempted = true; await saveState(); }
+  await api.createWorkers(cluster, owner, signal, owner.existingClusterId ? id : undefined);
+  const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal, Object.values(input.environments).flatMap(env => Object.values(env)), owner);
   try {
     for (let attempt = 0; ; attempt++) {
       try {
@@ -188,6 +192,35 @@ export async function startManagedKubernetes(input: LocalKubernetesInput, prepar
       if (attempt % 3 === 0) progress("Ожидаем готовности рабочих узлов");
       await delay(10000, undefined, { signal });
     }
+    const identities: Record<string, RuntimeIdentity> = {};
+    const images: Record<string, string> = {};
+    const published = new Map<string, string>();
+    for (const name of Object.keys(plan.services)) {
+      const localImage = input.images[name]!;
+      const size = Number(await runProcess("docker", ["image", "inspect", "--format", "{{.Size}}", localImage], { signal }));
+      if (!Number.isSafeInteger(size) || size <= 0 || size > 1024 ** 3) throw new Error(`Образ ${name} превышает резерв сметы 1 ГБ.`);
+      const identity = await inspectRuntimeIdentity(localImage, input.users[name]!, id, directory, name, signal);
+      if (identity) identities[name] = identity;
+      let digest = published.get(localImage) ?? state.images[name];
+      if (!digest && previous) {
+        const references: unknown = JSON.parse(await runProcess("docker", ["image", "inspect", "--format", "{{json .RepoDigests}}", localImage], { signal }));
+        digest = Array.isArray(references) ? references.find((reference: unknown) => typeof reference === "string" &&
+          state.artifactIds.some(artifactId => reference.startsWith(`${config.registry}/agent-${artifactId}@sha256:`))) : undefined;
+      }
+      if (digest && (!state.artifactIds.some(artifactId => digest!.startsWith(`${config.registry}/agent-${artifactId}@sha256:`)) || !/@sha256:[a-f0-9]{64}$/.test(digest)))
+        throw new Error("Ссылка опубликованного образа не принадлежит заданию.");
+      if (!digest) {
+        const artifactId = randomUUID();
+        if (state.artifactIds.length >= 120) throw new Error("Достигнут лимит сохранённых образов приложения. Освободите старые версии перед обновлением.");
+        state.artifactIds.push(artifactId); await saveState();
+        progress(`Публикуем образ компонента ${name}`);
+        digest = await trackProgress(`Публикуем ${name}`, () => publishDockerImage(localImage, `${config.registry}/agent-${artifactId}:snapshot`, config, directory, signal),
+          ({ elapsedSeconds }) => progress(`Загружаем ${name} в реестр · ${elapsedSeconds} с`));
+        published.set(localImage, digest);
+      }
+      images[name] = digest;
+      published.set(localImage, digest); state.images[name] = digest; await saveState();
+    }
     let storageClassName: string | undefined;
     if (plan.volumes.length) {
       const storage = z.object({ items: z.array(z.object({ metadata: z.object({ name: z.string(), annotations: z.record(z.string(), z.string()).optional() }),
@@ -199,7 +232,8 @@ export async function startManagedKubernetes(input: LocalKubernetesInput, prepar
     }
     const namespace = `agent-${id}`;
     const manifest = renderKubernetesPlan(plan, images, input.environments, input.users, namespace, input.entryService, input.entryPort,
-      { publicServiceType: "LoadBalancer", volumeGiB: owner.volumeGiB, ...(storageClassName ? { storageClassName } : {}), identities });
+      { publicServiceType: "LoadBalancer", volumeGiB: owner.volumeGiB, ...(storageClassName ? { storageClassName } : {}), identities,
+        revisionId: input.revisionId ?? id });
     await writeFile(path.join(directory, "kubernetes.json"), JSON.stringify({ apiVersion: "v1", kind: "List", items: manifest.resources }, null, 2), { mode: 0o600 });
     state.namespaceAttempted = true; await saveState();
     const shared = manifest.resources.filter(resource => (resource as { kind: string }).kind !== "Deployment");
@@ -236,6 +270,7 @@ export async function cleanupManagedKubernetes(jobId: string, progress: (message
   const directory = path.join(JOBS_ROOT, jobId);
   const job = JobSchema.parse(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8")));
   if (job.id !== jobId || job.deploymentTarget !== "managed-kubernetes") throw new Error("Задание другого типа.");
+  if (job.deploymentId && job.deploymentId !== jobId) return cleanupManagedKubernetes(job.deploymentId, progress, purgeData);
   let state: KubernetesState;
   try { state = StateSchema.parse(JSON.parse(await readFile(path.join(directory, "kubernetes-state.json"), "utf8"))); }
   catch (error) {
@@ -248,13 +283,14 @@ export async function cleanupManagedKubernetes(jobId: string, progress: (message
   const signal = AbortSignal.timeout(25 * 60000), api = new ManagedKubernetes(config);
   const saveState = () => writeJournal(path.join(directory, "kubernetes-state.json"), state);
   try {
-    const cluster = await api.ownedCluster(jobId, signal);
+    const cluster = state.clusterOwnership === "existing"
+      ? await api.existingCluster(z.uuid().parse(state.clusterId), signal) : await api.ownedCluster(jobId, signal);
     if (cluster && state.clusterId && cluster.id !== state.clusterId) throw new Error("Идентификатор кластера не совпадает с журналом очистки.");
     if (!cluster && state.clusterAttempted && !state.clusterVerified && (!state.creationOperationId || !await api.operationFinished(state.creationOperationId, signal)))
       throw new Error("Результат создания кластера пока неизвестен. Повторите deploy-cleanup после проверки операции в Cloud.ru.");
     if (cluster && state.namespaceAttempted) {
       if (state.hasPersistentData && !state.expiresAt && !purgeData) throw new Error(`Для удаления постоянных данных укажите deploy-cleanup ${jobId} --purge-data. Тестовое окно владельца разрешает удаление тестовых данных автоматически.`);
-      const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal);
+      const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal, [], state);
       try {
         progress("Удаляем приложение и ожидаем освобождения дисков и балансировщика");
         await connection.run(["delete", "namespace", `agent-${jobId}`, "--ignore-not-found", "--wait=true", "--timeout=600s"], undefined, 630000);
@@ -268,7 +304,12 @@ export async function cleanupManagedKubernetes(jobId: string, progress: (message
         state.namespaceAttempted = false; await saveState();
       } finally { await connection.close(); }
     }
-    if (cluster) await api.remove(jobId, signal, progress, state.clusterId ?? cluster.id);
+    if (cluster && state.clusterOwnership === "existing" && state.workerPoolAttempted) {
+      progress("Удаляем рабочие узлы этого задания");
+      await api.removeWorkers(cluster, jobId, signal);
+      state.workerPoolAttempted = false; await saveState();
+    }
+    if (cluster && state.clusterOwnership === "created") await api.remove(jobId, signal, progress, state.clusterId ?? cluster.id);
     state.clusterAttempted = false; await saveState();
     for (const artifactId of [...state.artifactIds]) {
       await removeRegistryArtifact(config, artifactId);
@@ -276,6 +317,15 @@ export async function cleanupManagedKubernetes(jobId: string, progress: (message
     }
     job.status = "cancelled"; job.deployed = false; job.createAttempted = false; job.publishAttempted = false; delete job.url;
     await saveJob(directory, job);
+    for (const version of await loadJobs()) {
+      if (version.job.deploymentId !== jobId) continue;
+      version.job.status = "cancelled";
+      version.job.deployed = false;
+      version.job.createAttempted = false;
+      version.job.publishAttempted = false;
+      delete version.job.url;
+      await saveJob(version.directory, version.job);
+    }
   } catch (error) { job.status = "cleanup-required"; await saveJob(directory, job); throw error; }
 }
 
@@ -293,16 +343,19 @@ export async function managedKubernetesStatus(jobId: string) {
   z.uuid().parse(jobId);
   const directory = path.join(JOBS_ROOT, jobId);
   const job = JobSchema.parse(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8")));
+  if (job.id !== jobId || job.deploymentTarget !== "managed-kubernetes") throw new Error("Задание другого типа.");
+  if (job.deploymentId && job.deploymentId !== jobId) return managedKubernetesStatus(job.deploymentId);
   const state = StateSchema.parse(JSON.parse(await readFile(path.join(directory, "kubernetes-state.json"), "utf8")));
   if (job.id !== jobId || state.jobId !== jobId || job.deploymentTarget !== "managed-kubernetes") throw new Error("Задание другого типа.");
   const config = loadCloudruConfig();
   sameKubernetesProject(config, state.projectId, state.registry);
   const signal = AbortSignal.timeout(90000), api = new ManagedKubernetes(config);
-  const cluster = await api.ownedCluster(jobId, signal);
+  const cluster = state.clusterOwnership === "existing"
+    ? await api.existingCluster(z.uuid().parse(state.clusterId), signal) : await api.ownedCluster(jobId, signal);
   if (!cluster) return { jobId, status: "deleted" };
   if (state.clusterId && cluster.id !== state.clusterId) throw new Error("Кластер не совпадает с журналом задания.");
   if (cluster.status !== "OBJECT_STATUS_RUNNING") return { jobId, clusterId: cluster.id, status: cluster.status };
-  const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal);
+  const connection = await openManagedKubernetesSession(config, api, cluster, directory, signal, [], state);
   try {
     const nodes = JSON.parse(await connection.run(["get", "nodes", "-o", "json"]));
     const pods = JSON.parse(await connection.run(["--namespace", `agent-${jobId}`, "get", "pods", "-o", "json"]));

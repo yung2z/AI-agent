@@ -7,6 +7,11 @@ export const KubernetesConfigSchema = z.strictObject({
   projectId: z.uuid(), clusterServiceAccountId: z.uuid(), subnetId: z.uuid(), zoneId: z.uuid(),
   controlPlaneFlavorId: z.uuid(), workerFlavorId: z.uuid(),
   version: z.string().regex(/^v1\.\d{2}\.\d{1,3}$/),
+  releaseChannel: z.enum(["RELEASE_CHANNEL_STABLE", "RELEASE_CHANNEL_REGULAR", "RELEASE_CHANNEL_RAPID"]).optional(),
+  networkPlugin: z.enum(["calico", "cilium"]).optional(),
+  existingClusterId: z.uuid().optional(),
+  apiNetwork: z.enum(["NETWORK_TYPE_PUBLIC", "NETWORK_TYPE_PRIVATE"]).optional(),
+  apiTunnelPort: z.number().int().min(1025).max(65535).optional(),
   workerCount: z.number().int().min(1).max(3).default(1),
   workerDiskGiB: z.number().int().min(30).max(100).default(40),
   volumeGiB: z.number().int().min(10).max(100).default(10),
@@ -44,8 +49,8 @@ export class ManagedKubernetes {
         throw new Error("Выбранная конфигурация Kubernetes недоступна в зоне.");
       return flavor;
     };
-    if (!catalog.channels.some(channel => channel.channel === "RELEASE_CHANNEL_STABLE" && channel.availableVersions.includes(owner.version)))
-      throw new Error("Выбранная версия Kubernetes отсутствует в стабильном канале.");
+    if (!catalog.channels.some(channel => channel.channel === (owner.releaseChannel ?? "RELEASE_CHANNEL_STABLE") && channel.availableVersions.includes(owner.version)))
+      throw new Error("Выбранная версия Kubernetes отсутствует в выбранном релизном канале.");
     const subnet = z.object({ id: z.uuid(), project: z.object({ id: z.uuid() }), availability_zone: z.object({ id: z.uuid() }) })
       .parse(await new InfrastructureApi(this.config, "compute", this.request).call("GET", `/api/v1/subnets/${owner.subnetId}`, signal));
     if (subnet.id !== owner.subnetId || subnet.project.id !== owner.projectId || subnet.availability_zone.id !== owner.zoneId)
@@ -75,6 +80,11 @@ export class ManagedKubernetes {
     if (matches.length > 1) throw new Error("Найдено несколько кластеров с именем задания. Нужна проверка владельца.");
     return matches[0];
   }
+  async existingCluster(id: string, signal: AbortSignal): Promise<ManagedCluster> {
+    const cluster = clusterSchema.parse(await this.api.call("GET", `/v3/clusters/${z.uuid().parse(id)}`, signal));
+    if (cluster.id !== id || cluster.projectId !== this.config.projectId) throw new Error("Существующий кластер принадлежит другому проекту.");
+    return cluster;
+  }
   async create(jobId: string, owner: KubernetesConfig, signal: AbortSignal): Promise<{ resourceId: string; id?: string }> {
     z.uuid().parse(jobId);
     owner = KubernetesConfigSchema.parse(owner);
@@ -83,8 +93,8 @@ export class ManagedKubernetes {
       name: `agent-${jobId}`, projectId: this.config.projectId,
       controlPlaneConfiguration: { zones: [owner.zoneId], version: owner.version, sizingConfiguration: { masterCount: 1, flavorId: owner.controlPlaneFlavorId } },
       networkConfiguration: { privateVipSubnetId: owner.subnetId, kubeApiInternet: true, magicRouterAnnouncement: false,
-        networkPlugin: { calico: { enabled: true } } },
-      releaseChannel: "RELEASE_CHANNEL_STABLE",
+        networkPlugin: { [owner.networkPlugin ?? "calico"]: { enabled: true } } },
+      releaseChannel: owner.releaseChannel ?? "RELEASE_CHANNEL_STABLE",
       identityConfiguration: { clusterSaId: owner.clusterServiceAccountId },
       bootstrapManagedAddons: { persistentDiskCsiDriver: { enabled: true }, coredns: { enabled: true }, kubeProxy: { enabled: true } },
     };
@@ -109,7 +119,9 @@ export class ManagedKubernetes {
     return operation.done;
   }
   async waitReady(jobId: string, signal: AbortSignal, progress: (message: string) => void, operationId?: string): Promise<ManagedCluster> {
-    for (let attempt = 0; attempt < 120; attempt++) {
+    const startedAt = Date.now();
+    progress("Создание Kubernetes может занять около часа. Проверяем статус раз в минуту; после готовности деплой продолжится автоматически.");
+    for (let attempt = 0; attempt <= 60; attempt++) {
       const cluster = await this.ownedCluster(jobId, signal);
       if (cluster?.status === "OBJECT_STATUS_RUNNING") return cluster;
       if (cluster && ["OBJECT_STATUS_ERROR", "OBJECT_STATUS_DELETED"].includes(cluster.status)) {
@@ -124,37 +136,54 @@ export class ManagedKubernetes {
         const reference = operationId ? ` Операция ${operationId}${code === undefined ? "" : `, код ${code}`}.` : "";
         throw new Error(`Cloud.ru не смог запустить кластер.${reference} Сохраните номер операции для поддержки Cloud.ru. Диагностика доступна в истории задания и консоли.`);
       }
-      if (attempt % 3 === 0) progress("Ожидаем готовности облачного кластера");
-      await delay(10000, undefined, { signal });
+      progress(`Ожидаем готовности облачного кластера · ${Math.floor((Date.now() - startedAt) / 60000)} мин · ${cluster?.status ?? "создание зарегистрировано"}`);
+      if (attempt < 60) await delay(60000, undefined, { signal });
     }
-    throw new Error("Кластер не стал готов за 20 минут.");
+    throw new Error("Кластер не стал готов за 60 минут.");
   }
-  async createWorkers(cluster: ManagedCluster, owner: KubernetesConfig, signal: AbortSignal): Promise<void> {
+  async createWorkers(cluster: ManagedCluster, owner: KubernetesConfig, signal: AbortSignal, jobId?: string): Promise<void> {
+    const poolName = jobId ? `agent-${z.uuid().parse(jobId)}` : "application";
     const result = z.object({ nodePools: z.array(z.object({ name: z.string(), clusterId: z.uuid(), status: z.string(),
       scalePolicy: z.object({ fixedScale: z.object({ count: z.number() }).optional() }),
       machineConfiguration: z.object({ flavor: z.object({ flavorId: z.uuid() }), disk: z.object({ typeName: z.string(), size: z.number() }) }),
       networkConfiguration: z.object({ nodesSubnetId: z.uuid() }) })).default([]), nextPageToken: z.string().default("") })
       .parse(await this.api.call("GET", `/v3/nodePools?clusterId=${cluster.id}&pageSize=100`, signal));
     if (result.nextPageToken) throw new Error("Нужно проверить все группы узлов перед продолжением задания.");
-    const pools = result.nodePools.filter(pool => pool.status !== "OBJECT_STATUS_DELETED");
+    const pools = result.nodePools.filter(pool => pool.status !== "OBJECT_STATUS_DELETED" && (!jobId || pool.name === poolName));
     if (pools.length) {
       const pool = pools[0]!;
-      if (pools.length !== 1 || pool.name !== "application" || pool.clusterId !== cluster.id || pool.machineConfiguration.flavor.flavorId !== owner.workerFlavorId ||
+      if (pools.length !== 1 || pool.name !== poolName || pool.clusterId !== cluster.id || pool.machineConfiguration.flavor.flavorId !== owner.workerFlavorId ||
         pool.machineConfiguration.disk.size !== owner.workerDiskGiB || pool.machineConfiguration.disk.typeName !== "SSD" ||
         pool.scalePolicy.fixedScale?.count !== owner.workerCount || pool.networkConfiguration.nodesSubnetId !== owner.subnetId)
         throw new Error("Существующая группа узлов отличается от согласованного плана.");
       return;
     }
     await this.api.call("POST", "/v3/nodePools", signal, {
-      clusterId: cluster.id, name: "application", scalePolicy: { fixedScale: { count: owner.workerCount } },
+      clusterId: cluster.id, name: poolName, scalePolicy: { fixedScale: { count: owner.workerCount } },
       machineConfiguration: { flavorId: owner.workerFlavorId, disk: { typeName: "SSD", size: owner.workerDiskGiB } },
       networkConfiguration: { nodesSubnetId: owner.subnetId },
       updateConfiguration: { strategy: "NODE_POOL_UPDATE_STRATEGY_ROLLING_UPDATE" },
     });
   }
-  async kubeConfig(cluster: ManagedCluster, signal: AbortSignal): Promise<string> {
+  async removeWorkers(cluster: ManagedCluster, jobId: string, signal: AbortSignal): Promise<void> {
+    const name = `agent-${z.uuid().parse(jobId)}`;
+    for (let attempt = 0; attempt < 120; attempt++) {
+      const page = z.object({ nodePools: z.array(z.object({ id: z.uuid(), clusterId: z.uuid(), name: z.string(), status: z.string() })).default([]),
+        nextPageToken: z.string().default("") }).parse(await this.api.call("GET", `/v3/nodePools?clusterId=${cluster.id}&pageSize=100`, signal));
+      if (page.nextPageToken) throw new Error("Нельзя подтвердить область удаления группы узлов.");
+      const matches = page.nodePools.filter(pool => pool.name === name && pool.status !== "OBJECT_STATUS_DELETED");
+      if (!matches.length) return;
+      if (matches.length !== 1 || matches[0]!.clusterId !== cluster.id) throw new Error("Неоднозначное владение группой узлов.");
+      const pool = matches[0]!;
+      if (pool.status !== "OBJECT_STATUS_DELETING") await this.api.call("DELETE", `/v3/nodePools/${pool.id}`, signal, undefined, true);
+      await delay(5000, undefined, { signal });
+    }
+    throw new Error("Удаление тестовой группы узлов ещё не подтверждено.");
+  }
+  async kubeConfig(cluster: ManagedCluster, signal: AbortSignal, network = "NETWORK_TYPE_PUBLIC"): Promise<string> {
+    z.enum(["NETWORK_TYPE_PUBLIC", "NETWORK_TYPE_PRIVATE"]).parse(network);
     const result = z.object({ config: z.string().max(256000) }).parse(await this.api.call("POST", `/v3/clusters/${cluster.id}:getKubeConfig`, signal,
-      { clusterId: cluster.id, network: "NETWORK_TYPE_PUBLIC" }));
+      { clusterId: cluster.id, network }));
     return Buffer.from(result.config, "base64").toString("utf8");
   }
   async remove(jobId: string, signal: AbortSignal, progress: (message: string) => void = () => {}, expectedId?: string): Promise<void> {

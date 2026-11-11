@@ -5,7 +5,7 @@ import { userInfo } from "node:os";
 import { z } from "zod";
 import { runProcess } from "../sandbox/process.js";
 import { trackProgress } from "../sandbox/progress.js";
-import { JOBS_ROOT, JobSchema, saveJob } from "./jobs.js";
+import { JOBS_ROOT, JobSchema, loadJobs, saveJob } from "./jobs.js";
 import type { ComposeApplicationPlan } from "./compose-plan.js";
 import { renderKubernetesPlan } from "./kubernetes-plan.js";
 
@@ -42,11 +42,16 @@ export interface LocalKubernetesInput {
   id: string; directory: string; plan: ComposeApplicationPlan;
   images: Record<string, string>; environments: Record<string, Record<string, string>>; users: Record<string, string>;
   entryService: string; entryPort: number; progress: (message: string) => void;
+  updating?: boolean;
+  revisionId?: string;
 }
 
 export async function startLocalKubernetes(input: LocalKubernetesInput, signal: AbortSignal): Promise<string> {
   const { id, directory, progress } = input;
   z.uuid().parse(id);
+  if (Object.values(input.plan.services).some(service => service.egressDestinations?.length)) {
+    throw new Error("Для локальной проверки компонентов с внешними HTTPS API выберите Docker Compose. Локальному Kubernetes требуется отдельная настройка сети для этого сценария.");
+  }
   const name = `agent-${id}`, network = `agent-k8s-${id}`;
   const executable = await kindExecutable(signal);
   const kubeconfig = path.join(directory, "kubeconfig");
@@ -59,33 +64,41 @@ export async function startLocalKubernetes(input: LocalKubernetesInput, signal: 
   for (const [service, image] of Object.entries(input.images)) {
     let tag = tagged.get(image);
     if (!tag) {
-      tag = `deploy-agent-k8s:${id}-${tagged.size}`;
+      const imageId = await docker(["image", "inspect", "--format", "{{.Id}}", image]);
+      if (!/^sha256:[a-f0-9]{64}$/.test(imageId)) throw new Error("Недопустимый идентификатор Kubernetes-образа.");
+      tag = `deploy-agent-k8s:${id}-${tagged.size}-${imageId.slice(7, 19)}`;
       await docker(["tag", image, tag]); tagged.set(image, tag);
     }
     images[service] = tag;
   }
-  const plan = renderKubernetesPlan(input.plan, images, input.environments, input.users, name, input.entryService, input.entryPort);
+  const plan = renderKubernetesPlan(input.plan, images, input.environments, input.users, name, input.entryService, input.entryPort,
+    { revisionId: input.revisionId ?? id });
   await writeFile(path.join(directory, "kubernetes.json"), JSON.stringify({ apiVersion: "v1", kind: "List", items: plan.resources }, null, 2), { mode: 0o600 });
   await writeFile(config, JSON.stringify({ kind: "Cluster", apiVersion: "kind.x-k8s.io/v1alpha4",
     networking: { apiServerAddress: "127.0.0.1" }, nodes: [{ role: "control-plane", image: NODE_IMAGE,
       extraPortMappings: [{ containerPort: 30080, hostPort: 0, listenAddress: "127.0.0.1", protocol: "TCP" }] }] }), { mode: 0o600 });
   try {
-    await docker(["network", "create", "--label", `deploy-agent.kubernetes-job=${id}`, network]);
-    progress("Создаём отдельный Kubernetes внутри Docker");
-    let stage = "Загружаем образ узла Kubernetes для первого запуска";
-    await trackProgress("Подготавливаем локальный Kubernetes", () => runProcess(executable,
-      ["create", "cluster", "--name", name, "--config", config, "--kubeconfig", kubeconfig, "--wait", "180s"],
-      { signal, env: { KIND_EXPERIMENTAL_DOCKER_NETWORK: network }, timeoutMs: 10 * 60_000,
-        stderrFile: path.join(directory, "kind-create.log"), label: "Создание локального Kubernetes",
-        onStderrLine: (line) => {
-          if (line.includes("Preparing nodes")) stage = "Создаём узел Kubernetes";
-          if (line.includes("Starting control-plane")) stage = "Запускаем управление кластером";
-          if (line.includes("Installing CNI")) stage = "Настраиваем сеть контейнеров";
-          if (line.includes("Installing StorageClass")) stage = "Настраиваем хранилище данных";
-          if (line.includes("Waiting")) stage = "Ожидаем готовности Kubernetes";
-        } }), ({ elapsedSeconds }) => progress(`${stage} · ${elapsedSeconds} с`));
-    if (process.platform === "win32") await runProcess("icacls", [kubeconfig, "/inheritance:r", "/grant:r", `${userInfo().username}:F`], { signal });
-    else await chmod(kubeconfig, 0o600);
+    if (!input.updating) {
+      await docker(["network", "create", "--label", `deploy-agent.kubernetes-job=${id}`, network]);
+      progress("Создаём отдельный Kubernetes внутри Docker");
+      let stage = "Загружаем образ узла Kubernetes для первого запуска";
+      await trackProgress("Подготавливаем локальный Kubernetes", () => runProcess(executable,
+        ["create", "cluster", "--name", name, "--config", config, "--kubeconfig", kubeconfig, "--wait", "180s"],
+        { signal, env: { KIND_EXPERIMENTAL_DOCKER_NETWORK: network }, timeoutMs: 10 * 60_000,
+          stderrFile: path.join(directory, "kind-create.log"), label: "Создание локального Kubernetes",
+          onStderrLine: (line) => {
+            if (line.includes("Preparing nodes")) stage = "Создаём узел Kubernetes";
+            if (line.includes("Starting control-plane")) stage = "Запускаем управление кластером";
+            if (line.includes("Installing CNI")) stage = "Настраиваем сеть контейнеров";
+            if (line.includes("Installing StorageClass")) stage = "Настраиваем хранилище данных";
+            if (line.includes("Waiting")) stage = "Ожидаем готовности Kubernetes";
+          } }), ({ elapsedSeconds }) => progress(`${stage} · ${elapsedSeconds} с`));
+      if (process.platform === "win32") await runProcess("icacls", [kubeconfig, "/inheritance:r", "/grant:r", `${userInfo().username}:F`], { signal });
+      else await chmod(kubeconfig, 0o600);
+    } else {
+      const label = await docker(["inspect", "--format", '{{index .Config.Labels "io.x-k8s.kind.cluster"}}', `${name}-control-plane`]);
+      if (label !== name) throw new Error("Локальный Kubernetes не принадлежит этому приложению.");
+    }
     for (const tag of tagged.values()) {
       progress("Передаём образ приложения в локальный Kubernetes");
       await trackProgress("Переносим образ в Kubernetes", () => runProcess(executable,
@@ -95,8 +108,10 @@ export async function startLocalKubernetes(input: LocalKubernetesInput, signal: 
     // kind's default CNI does not enforce NetworkPolicy. Apply the local test
     // cluster's egress boundary in its trusted node, before project pods start.
     const node = `${name}-control-plane`;
-    await docker(["exec", node, "iptables", "-I", "FORWARD", "1", "-s", "10.244.0.0/16", "!", "-d", "10.244.0.0/16", "-j", "REJECT"]);
-    await docker(["exec", node, "iptables", "-I", "FORWARD", "1", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]);
+    if (!input.updating) {
+      await docker(["exec", node, "iptables", "-I", "FORWARD", "1", "-s", "10.244.0.0/16", "!", "-d", "10.244.0.0/16", "-j", "REJECT"]);
+      await docker(["exec", node, "iptables", "-I", "FORWARD", "1", "-m", "conntrack", "--ctstate", "ESTABLISHED,RELATED", "-j", "ACCEPT"]);
+    }
     const shared = plan.resources.filter((resource) => (resource as { kind: string }).kind !== "Deployment");
     await kubectl(["apply", "--server-side", "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "List", items: shared }));
     await kubectl(["apply", "--server-side", "-f", "-"], JSON.stringify({ apiVersion: "v1", kind: "List", items: plan.secrets }));
@@ -114,16 +129,18 @@ export async function startLocalKubernetes(input: LocalKubernetesInput, signal: 
     if (!port) throw new Error("Не удалось получить локальный URL Kubernetes.");
     return `http://127.0.0.1:${port}`;
   } catch (error) {
-    await stopLocalKubernetes(id).catch(() => {});
+    if (!input.updating) await stopLocalKubernetes(id).catch(() => {});
     throw error;
   }
 }
 
 export async function stopLocalKubernetes(jobId: string): Promise<void> {
   z.uuid().parse(jobId);
-  const directory = path.join(JOBS_ROOT, jobId);
-  const job = JobSchema.parse(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8")));
+  let directory = path.join(JOBS_ROOT, jobId);
+  let job = JobSchema.parse(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8")));
   if (job.id !== jobId || job.deploymentTarget !== "local-kubernetes") throw new Error("Задание другого типа.");
+  jobId = job.deploymentId ?? jobId;
+  directory = path.join(JOBS_ROOT, jobId);
   const name = `agent-${jobId}`;
   const nodes = await runProcess("docker", ["ps", "-aq", "--filter", `label=io.x-k8s.kind.cluster=${name}`]);
   for (const node of nodes.split(/\s+/).filter(Boolean)) {
@@ -135,8 +152,14 @@ export async function stopLocalKubernetes(jobId: string): Promise<void> {
     if (!/^[a-f0-9]{12,64}$/.test(network)) throw new Error("Недопустимый ID сети Kubernetes.");
     await runProcess("docker", ["network", "rm", network]);
   }
-  job.deployed = false; delete job.url; job.status = "cancelled";
-  await saveJob(directory, job);
+  for (const version of await loadJobs()) {
+    if ((version.job.deploymentId ?? version.job.id) !== jobId) continue;
+    version.job.deployed = false;
+    version.job.createAttempted = false;
+    delete version.job.url;
+    version.job.status = "cancelled";
+    await saveJob(version.directory, version.job);
+  }
 }
 
 export async function localKubernetesStatus(jobId: string) {
@@ -144,5 +167,6 @@ export async function localKubernetesStatus(jobId: string) {
   const directory = path.join(JOBS_ROOT, jobId);
   const job = JobSchema.parse(JSON.parse(await readFile(path.join(directory, "job.json"), "utf8")));
   if (job.id !== jobId || job.deploymentTarget !== "local-kubernetes") throw new Error("Задание другого типа.");
-  return JSON.parse(await runProcess("kubectl", ["--kubeconfig", path.join(directory, "kubeconfig"), "--namespace", `agent-${jobId}`, "get", "pods", "-o", "json"], { timeoutMs: 20_000 }));
+  const rootId = job.deploymentId ?? jobId;
+  return JSON.parse(await runProcess("kubectl", ["--kubeconfig", path.join(JOBS_ROOT, rootId, "kubeconfig"), "--namespace", `agent-${rootId}`, "get", "pods", "-o", "json"], { timeoutMs: 20_000 }));
 }

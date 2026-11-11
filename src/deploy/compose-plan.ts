@@ -1,11 +1,19 @@
 import { lstat, readFile, realpath } from "node:fs/promises";
 import path from "node:path";
 import { parseDocument } from "yaml";
+import type { ComponentProfile } from "./component-resources.js";
 
 const MAX_COMPOSE_BYTES = 256 * 1024;
 export const COMPOSE_FILE_NAMES = ["compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml"];
 
 export interface ComposeServicePlan {
+  resourceProfile?: ComponentProfile;
+  kind?: "worker";
+  initialization?: string[];
+  imageCommand?: string[];
+  imageEntrypoint?: string[];
+  egressHosts?: string[];
+  egressDestinations?: string[];
   image?: string;
   build?: { context: string; dockerfile?: string };
   command?: string | string[];
@@ -59,7 +67,8 @@ function portNumber(value: unknown): number {
   const port = Number(text); if (port < 1 || port > 65535) fail("порт должен быть числом от 1 до 65535."); return port;
 }
 
-export async function readComposePlan(sourceDirectory: string, composeFile?: string): Promise<ComposeApplicationPlan | undefined> {
+export async function readComposePlan(sourceDirectory: string, composeFile?: string,
+  prepare?: (document: Record<string, unknown>, filename: string) => Promise<Record<string, unknown>>): Promise<ComposeApplicationPlan | undefined> {
   const root = await realpath(sourceDirectory);
   let selected: string | undefined;
   if (composeFile !== undefined) {
@@ -81,7 +90,13 @@ export async function readComposePlan(sourceDirectory: string, composeFile?: str
   const text = await readFile(filename, "utf8");
   const doc = parseDocument(text, { uniqueKeys: true, prettyErrors: false });
   if (doc.errors.length) fail("YAML содержит ошибку или повторяющийся ключ.");
-  const top = plain(doc.toJS({ maxAliasCount: 20 }), "корень");
+  const document = plain(doc.toJS({ maxAliasCount: 20 }), "корень");
+  const top = prepare ? await prepare(document, selected) : document;
+  return parseComposeDocument(top, selected);
+}
+
+export function parseComposeDocument(input: unknown, selected = "compose.yaml"): ComposeApplicationPlan {
+  const top = plain(input, "корень");
   if (Object.keys(top).some((key) => !["name", "services", "volumes", "networks", "version"].includes(key))) fail("обнаружен неподдерживаемый раздел верхнего уровня.");
   const declaredVolumes = plain(top.volumes ?? {}, "volumes");
   const volumeNames = Object.keys(declaredVolumes);
@@ -98,7 +113,7 @@ export async function readComposePlan(sourceDirectory: string, composeFile?: str
   const rawServices = plain(top.services, "services");
   if (Object.keys(rawServices).length > 12) fail("разрешено не более 12 сервисов.");
   const services: Record<string, ComposeServicePlan> = {};
-  const allowed = new Set(["image", "build", "command", "environment", "depends_on", "ports", "expose", "volumes", "healthcheck", "networks", "working_dir", "entrypoint", "container_name", "restart"]);
+  const allowed = new Set(["image", "build", "command", "environment", "depends_on", "ports", "expose", "volumes", "healthcheck", "networks", "working_dir", "entrypoint", "container_name", "restart", "x-agent-kind"]);
   const forbidden = new Set(["privileged", "devices", "cap_add", "network_mode", "pid", "ipc", "extra_hosts", "env_file", "secrets", "configs", "runtime", "security_opt", "volumes_from", "userns_mode", "build.secrets", "build.ssh", "build.args"]);
   for (const [name, value] of Object.entries(rawServices)) {
     if (!validName(name)) fail("недопустимое имя сервиса.");
@@ -108,6 +123,10 @@ export async function readComposePlan(sourceDirectory: string, composeFile?: str
     if (config.restart !== undefined && !["always", "unless-stopped"].includes(String(config.restart))) fail(`сервис ${name}: для постоянно работающего приложения требуется restart always или unless-stopped.`);
     for (const key of Object.keys(config)) if (forbidden.has(key) || !allowed.has(key)) fail(`сервис ${name}: параметр ${key} не поддерживается исполнителем деплоя.`);
     const service: ComposeServicePlan = { environment: {}, dependsOn: [], dependencyConditions: {}, ports: [], volumes: [] };
+    if (config["x-agent-kind"] !== undefined) {
+      if (config["x-agent-kind"] !== "worker") fail("x-agent-kind допускает только worker.");
+      service.kind = "worker";
+    }
     if (typeof containerName === "string" && containerName !== name) service.aliases = [containerName];
     if (config.image !== undefined) service.image = safeImage(config.image, `image сервиса ${name}`);
     if (config.build !== undefined) {
@@ -139,7 +158,7 @@ export async function readComposePlan(sourceDirectory: string, composeFile?: str
       const envValue = (value: unknown): string => {
         if (typeof value !== "string" || value.length > 8192 || /[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f]/.test(value)) fail("environment принимает только безопасные строковые значения до 8192 символов.");
         // Keep simple Compose references intact for the executor to resolve from explicit runtime inputs.
-        const stripped = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::-([^{}$]*))?\}/g, "");
+        const stripped = value.replace(/\$\{([A-Za-z_][A-Za-z0-9_]*)(?::[-?]([^{}$]*))?\}/g, "");
         if (/[{}]/.test(stripped) || /\$(?!\{)/.test(stripped)) fail("environment поддерживает только ${VAR} и ${VAR:-default}.");
         return value;
       };
@@ -168,7 +187,8 @@ export async function readComposePlan(sourceDirectory: string, composeFile?: str
         const deps = plain(config.depends_on, "depends_on");
         for (const [dep, rawCondition] of Object.entries(deps)) {
           const condition = plain(rawCondition, "depends_on condition");
-          if (Object.keys(condition).some((key) => key !== "condition")) fail("depends_on поддерживает только condition.");
+          if (Object.keys(condition).some((key) => !["condition", "restart"].includes(key)) ||
+            condition.restart !== undefined && typeof condition.restart !== "boolean") fail("depends_on поддерживает condition и restart.");
           const value = condition.condition ?? "service_started";
           if (value !== "service_started" && value !== "service_healthy") fail("depends_on допускает только service_started или service_healthy.");
           service.dependsOn.push(safeText(dep, "depends_on")); service.dependencyConditions[dep] = value;
@@ -205,19 +225,22 @@ export async function readComposePlan(sourceDirectory: string, composeFile?: str
       if (!Array.isArray(config.volumes)) fail("volumes должен быть списком.");
       for (const rawMount of config.volumes) {
         let source: string, target: string;
+        let readOnly: boolean | undefined;
         if (typeof rawMount === "string") {
           const parts = rawMount.split(":");
-          if (parts.length !== 2) fail("разрешены только именованные тома без bind mounts и опций.");
-          [source, target] = parts as [string, string];
+          if (parts.length < 2 || parts.length > 3 || parts.length === 3 && !["ro", "rw"].includes(parts[2]!)) fail("Для именованных томов разрешены режимы ro и rw.");
+          source = parts[0]!; target = parts[1]!;
+          if (parts.length === 3) readOnly = parts[2] === "ro";
         } else {
           const mount = plain(rawMount, "volume mount");
           if (mount.type !== "volume" || mount.source === undefined || Object.keys(mount).some((key) => !["type", "source", "target", "read_only", "consistency"].includes(key))) fail("разрешены только именованные тома.");
           source = safeText(mount.source, "volume source"); target = safeText(mount.target, "volume target");
+          if (mount.read_only !== undefined && typeof mount.read_only !== "boolean") fail("volume read_only должен быть булевым значением.");
+          readOnly = mount.read_only as boolean | undefined;
         }
+        if (/(?:^|\/)docker\.sock$/.test(source)) fail(`Сервис ${name} требует доступ к Docker-демону хоста. Подготовьте конфигурацию приложения с отдельным HTTP-входом для Kubernetes.`);
         if (!volumeNames.includes(source)) fail(`Сервис ${name} подключает каталог хоста или необъявленный том. Для новых данных задайте именованный том в volumes. Существующие данные требуют отдельного переноса.`);
         if (!safeContainerTarget(target)) fail("mount должен использовать безопасный путь назначения внутри контейнера.");
-        const readOnly = typeof rawMount === "object" && rawMount !== null && !Array.isArray(rawMount) ? (rawMount as Record<string, unknown>).read_only : undefined;
-        if (readOnly !== undefined && typeof readOnly !== "boolean") fail("volume read_only должен быть булевым значением.");
         service.volumes.push({ name: source, target, ...(readOnly === undefined ? {} : { readOnly }) });
       }
     }

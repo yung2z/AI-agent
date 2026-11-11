@@ -5,6 +5,8 @@ import { z } from "zod";
 import type { CloudruConfig } from "./config.js";
 import { readLimitedBody } from "../security/boundaries.js";
 import { setTimeout as delay } from "node:timers/promises";
+import { redactDiagnosticLog } from "../deploy/diagnostics.js";
+import { deploymentSettings } from "../deploy/settings.js";
 
 // Only this task's unique repository can be removed. Credentials go to a fixed Cloud.ru identity endpoint.
 export async function removeRegistryArtifact(config: CloudruConfig, jobId: string): Promise<void> {
@@ -57,9 +59,20 @@ export async function publishDockerImage(image: string, target: string, config: 
   const dockerConfig = path.join(directory, "docker-auth");
   await mkdir(dockerConfig, { mode: 0o700 });
   await writeFile(path.join(dockerConfig, "config.json"), "{}", { mode: 0o600 });
-  const command = (args: string[], stdin?: string) => runProcess("docker", ["--config", dockerConfig, ...args], {
-    signal, timeoutMs: 5 * 60_000, label: "Публикация образа", ...(stdin ? { stdin } : {}),
-  });
+  const command = async (args: string[], stdin?: string) => {
+    let diagnostic = "";
+    try {
+      return await runProcess("docker", ["--config", dockerConfig, ...args], {
+        signal, timeoutMs: 5 * 60_000, label: "Публикация образа", ...(stdin ? { stdin } : {}),
+        onStderrLine: line => { diagnostic = (diagnostic + "\n" + line).slice(-8000); },
+      });
+    } catch (error) {
+      const settings = deploymentSettings({ env: { REGISTRY_ID: config.keyId, REGISTRY_SECRET: config.keySecret } });
+      const message = redactDiagnosticLog(diagnostic || (error instanceof Error ? error.message : "Ошибка реестра"), settings);
+      await writeFile(path.join(directory, "registry-push.log"), message, { mode: 0o600 }).catch(() => {});
+      throw new Error(`Не удалось завершить публикацию образа в Cloud.ru (${args[0]}). Диагностика сохранена в registry-push.log.`, { cause: error });
+    }
+  };
   try {
     await command(["login", config.registry, "--username", config.keyId, "--password-stdin"], `${config.keySecret}\n`);
     await command(["tag", image, target]);

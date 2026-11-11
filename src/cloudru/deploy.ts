@@ -25,8 +25,11 @@ export function containerPayload(config: CloudruConfig, name: string, image: str
 
 const AppSchema = z.object({ id: z.uuid(), name: z.string(), description: z.string(), status: z.string().optional(),
   configuration: z.object({ ingress: z.object({ publicUri: z.string().nullish() }) }),
+  template: z.object({ containers: z.array(z.object({ image: z.string() })) }).optional(),
 });
 export interface CloudPublisher {
+  revisionReady?(name: string, ownerId: string, image: string, signal: AbortSignal): Promise<boolean>;
+  update?(name: string, image: string, ownerId: string, revisionId: string, signal: AbortSignal, settings: DeploymentSettings): Promise<void>;
   create(name: string, image: string, jobId: string, signal: AbortSignal, settings?: DeploymentSettings): Promise<void>;
   publicUrl(name: string, jobId: string, signal: AbortSignal): Promise<string | undefined>;
   removeOwned(name: string, jobId: string): Promise<void>;
@@ -76,6 +79,16 @@ export class CloudruPublisher implements CloudPublisher {
     if (existing) throw new Error("Сервис с таким именем уже существует; обновление запрещено.");
     await this.api("POST", "/v2/containers/", signal, containerPayload(this.config, name, image, jobId, settings));
   }
+  async update(name: string, image: string, ownerId: string, revisionId: string, signal: AbortSignal, settings: DeploymentSettings): Promise<void> {
+    const existing = AppSchema.parse(await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal));
+    if (existing.name !== `agent-${ownerId}` || name !== existing.name || existing.description !== `deploy-agent-job:${ownerId}`) {
+      throw new Error("Сервис для обновления не принадлежит этому деплою.");
+    }
+    const payload = containerPayload(this.config, `agent-${revisionId}`, image, revisionId, settings);
+    await this.api("PATCH", `/v2/containers/${encodeURIComponent(name)}`, signal, {
+      template: payload.template,
+    });
+  }
   async publicUrl(name: string, jobId: string, signal: AbortSignal): Promise<string | undefined> {
     const response = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
     if (!response) return undefined;
@@ -87,6 +100,11 @@ export class CloudruPublisher implements CloudPublisher {
     if (/^[a-z0-9-]+\.containerapps\.ru$/.test(uri)) return `https://${uri}`;
     if (!uri.startsWith("https://")) throw new Error("Cloud.ru: недопустимый публичный адрес сервиса.");
     return uri;
+  }
+  async revisionReady(name: string, ownerId: string, image: string, signal: AbortSignal): Promise<boolean> {
+    const result = AppSchema.parse(await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal));
+    if (result.name !== name || result.description !== `deploy-agent-job:${ownerId}`) throw new Error("Сервис не принадлежит этому приложению.");
+    return result.status?.toLowerCase() === "running" && Boolean(result.template?.containers.some(container => container.image === image));
   }
   async removeOwned(name: string, jobId: string): Promise<void> {
     const signal = AbortSignal.timeout(90_000);

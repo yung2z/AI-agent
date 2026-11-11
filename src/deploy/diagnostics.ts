@@ -26,7 +26,9 @@ export const ExecutionEvidenceSchema = z.strictObject({
   exitCode: z.number().int().optional(), oomKilled: z.boolean().optional(),
 });
 export const ProcessFailureSchema = z.strictObject({ timedOut: z.boolean(), exitCode: z.number().int().nullable() });
+export const BuildResourcesSchema = z.strictObject({ memoryLimitMiB: z.number().int().min(128).max(65536), oomKilled: z.boolean() });
 export interface DiagnosticEvidence { stage: "analysis" | "build" | "health"; attempt: number; facts: unknown; logExcerpt: string;
+  buildResources?: { memoryLimitMiB: number; oomKilled: boolean };
   process?: z.infer<typeof ProcessFailureSchema>;
   execution?: z.infer<typeof ExecutionEvidenceSchema> }
 
@@ -69,11 +71,19 @@ export async function diagnosticEvidence(directory: string, stage: DiagnosticEvi
     return { stage, attempt, facts, execution, ...(process ? { process } : {}), logExcerpt: "Runtime log withheld: application environment values are configured. Diagnose from static facts; do not request secret values." };
   }
   const chunks: string[] = [];
+  let buildResources: DiagnosticEvidence["buildResources"];
+  if (stage === "build") {
+    try {
+      const filename = path.join(directory, "build-resources.json");
+      if ((await stat(filename)).size < 4096) buildResources = BuildResourcesSchema.parse(JSON.parse(await readFile(filename, "utf8")));
+    } catch { /* An unavailable counter does not confirm an out-of-memory failure. */ }
+  }
   for (const name of stage === "analysis" ? ["analyze.log"] : stage === "build" ? ["builder-stderr.log", "build.log"] : ["runtime-stdout.log", "runtime-stderr.log"]) {
     const file = path.join(directory, name);
     try { if ((await stat(file)).size <= 2 * 1024 * 1024) chunks.push(await readFile(file, "utf8")); } catch { /* No log is preferable to unbounded or foreign paths. */ }
   }
-  return { stage, attempt, facts, ...(stage === "health" ? { execution } : {}), ...(process ? { process } : {}), logExcerpt: redactDiagnosticLog(chunks.join("\n"), settings) };
+  return { stage, attempt, facts, ...(stage === "health" ? { execution } : {}), ...(process ? { process } : {}),
+    ...(buildResources ? { buildResources } : {}), logExcerpt: redactDiagnosticLog(chunks.join("\n"), settings) };
 }
 export function validateDiagnosis(input: unknown): Diagnosis {
   assertSafeModelOutput(input);
