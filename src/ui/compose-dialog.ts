@@ -56,6 +56,7 @@ export function composeCallbacks(options: DeployCommandOptions, interactive: boo
       return !isCancel(choice) && choice;
     },
     approveInfrastructure: async preparation => {
+      if (!preparation.owner.existingClusterId) console.error(hint("Создание кластера может занять около часа, подготовка рабочих узлов — ещё до 30 минут. CLI будет показывать статус и продолжит деплой автоматически."));
       console.error(table(["Расчёт", "Стоимость"], [
         [`Запуск на ${preparation.planned.hours} ч`, rubles(preparation.planned.totalKopecks)],
         ["Круглосуточная работа за 730 ч", rubles(preparation.monthly.totalKopecks)],

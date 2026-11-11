@@ -29,6 +29,7 @@ export interface DeployCommandOptions {
   savedSettings?: import("../deploy/settings.js").DeploymentSettings;
   hosting?: string;
   botMode?: string;
+  botTokenFile?: string;
   entrypoint?: string; healthPath?: string; buildOnly?: boolean; yes?: boolean;
   llm?: boolean; port?: string; profile?: string; startCommand?: string; settingsFile?: string;
   kind?: string; staticDirectory?: string; keepWarm?: boolean; json?: boolean;
@@ -86,6 +87,15 @@ export async function runDeploymentCommand(source: string, options: DeployComman
     ...(options.botMode ? { bot: { mode: options.botMode } } : {}),
     ...(options.keepWarm ? { keepWarm: true } : {}), ...(spending ? { budget: spending } : {}) }); }
   catch { throw new Error("Недопустимые настройки: проверьте порт, профиль, имена переменных и публичные buildEnv."); }
+  if (options.botTokenFile) {
+    if (!settings.bot) throw new Error("Для --bot-token-file задайте --bot-mode webhook или polling.");
+    try {
+      if ((await stat(options.botTokenFile)).size > 1024) throw new Error();
+      const token = (await readFile(options.botTokenFile, "utf8")).trim();
+      if (!/^\d{5,20}:[a-zA-Z0-9_-]{20,100}$/.test(token)) throw new Error();
+      settings.env[settings.bot.tokenVariable] = token;
+    } catch { throw new Error("Не удалось прочитать токен BotFather. Проверьте файл с одним токеном размером до 1 КиБ."); }
+  }
   const advanced = options.advanced ?? false;
   const localPreview = options.target === "local-http";
   let affordableProfiles: ("small" | "standard")[] | undefined;

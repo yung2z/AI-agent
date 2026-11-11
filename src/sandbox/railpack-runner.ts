@@ -55,9 +55,11 @@ export function buildkitMemoryMiB(): number {
 }
 export function buildkitCreateArgs(job: SandboxJob): string[] {
   const memory = `${buildkitMemoryMiB()}m`;
+  const apparmorProfile = process.env.BUILDKIT_APPARMOR_PROFILE ?? "unconfined";
+  if (!/^[a-zA-Z0-9][a-zA-Z0-9_.-]{0,63}$/.test(apparmorProfile)) throw new Error("Некорректное имя профиля AppArmor сборщика.");
   return ["create", "--platform", "linux/amd64", "--name", `agent-buildkit-${job.id}`,
     "--label", "deploy-agent.managed=true", "--label", `deploy-agent.expires=${job.expiresAt}`,
-    "--user", "1000:1000", "--security-opt", "seccomp=unconfined", "--security-opt", "apparmor=unconfined",
+    "--user", "1000:1000", "--security-opt", "seccomp=unconfined", "--security-opt", `apparmor=${apparmorProfile}`,
     "--security-opt", "systempaths=unconfined", "--cpus", "2", "--memory", memory, "--memory-swap", memory,
     "--device", "/dev/fuse",
     "--tmpfs", "/home/user/.local/share/buildkit:rw,exec,nosuid,nodev,size=6144m,uid=1000,gid=1000,mode=0700",

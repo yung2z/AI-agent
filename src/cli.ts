@@ -211,6 +211,7 @@ export function createProgram(): Command {
     .option("--static-directory <path>", "Каталог статики для frontend, по умолчанию dist")
     .option("--hosting <type>", "Размещение статического frontend: s3 или container")
     .option("--bot-mode <mode>", "Telegram-бот: webhook или polling")
+    .option("--bot-token-file <path>", "Файл с токеном BotFather для runtime-переменной бота")
     .option("--keep-warm", "Держать 1 экземпляр постоянно; оплачивается и без запросов")
     .option("--json", "Печатать итоговый результат в JSON")
     .description("Собрать проект и получить ссылку на приложение")

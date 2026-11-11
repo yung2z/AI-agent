@@ -113,6 +113,12 @@ export function ciWorkflow(options: { artifact: string; image?: string; command?
       { uses: "actions/checkout@v4", with: { repository: options.agentRepository ?? "yung2z/AI-agent", ref: options.agentRef ?? "main", path: "deployment-agent",
         token: "${{ secrets.AGENT_REPOSITORY_TOKEN || github.token }}" } },
       { uses: "actions/setup-node@v4", with: { "node-version": "24" } },
+      { name: "Prepare rootless builder", run: [
+        "if [ -f /proc/sys/kernel/apparmor_restrict_unprivileged_userns ] && [ \"$(cat /proc/sys/kernel/apparmor_restrict_unprivileged_userns)\" = 1 ]; then",
+        "  printf '%s\\n' 'abi <abi/4.0>,' 'profile deploy-agent-buildkit flags=(unconfined) {' '  userns,' '}' | sudo apparmor_parser -r",
+        "  echo 'BUILDKIT_APPARMOR_PROFILE=deploy-agent-buildkit' >> \"$GITHUB_ENV\"",
+        "fi",
+      ].join("\n") },
       { name: "Install deployment agent", run: "npm ci", "working-directory": "deployment-agent" },
       { name: "Build", run: "node --import tsx src/main.ts " + args.map(shellQuote).join(" "), "working-directory": "deployment-agent" },
       { name: "Build diagnostics", if: "failure()", uses: "actions/upload-artifact@v4",
