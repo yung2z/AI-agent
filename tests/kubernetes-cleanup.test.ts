@@ -3,6 +3,7 @@ import path from "node:path";
 import { afterAll, beforeEach, expect, it, vi } from "vitest";
 
 const fixtures = vi.hoisted(() => ({ root: "", remove: vi.fn(), cluster: vi.fn(), operationFinished: vi.fn(),
+  existingCluster: vi.fn(), removeWorkers: vi.fn(), removeCluster: vi.fn(),
   projectId: "1ab32eaa-e397-41a4-bd24-4a118299a423", registry: "example.cr.cloud.ru" }));
 vi.mock("../src/deploy/jobs.js", async original => {
   const [{ mkdtempSync }, { tmpdir }, { default: pathModule }] = await Promise.all([import("node:fs"), import("node:os"), import("node:path")]);
@@ -14,6 +15,9 @@ vi.mock("../src/cloudru/registry.js", () => ({ removeRegistryArtifact: fixtures.
 vi.mock("../src/cloudru/kubernetes.js", () => ({ ManagedKubernetes: class {
   ownedCluster = fixtures.cluster;
   operationFinished = fixtures.operationFinished;
+  existingCluster = fixtures.existingCluster;
+  removeWorkers = fixtures.removeWorkers;
+  remove = fixtures.removeCluster;
 } }));
 import { cleanupManagedKubernetes } from "../src/deploy/kubernetes-cloud.js";
 
@@ -22,11 +26,26 @@ const first = "3525876c-d299-42b9-bcf6-6e404042e819", second = "7892a00b-ac54-4d
 let directory: string;
 beforeEach(async () => {
   vi.clearAllMocks(); fixtures.cluster.mockResolvedValue(undefined); fixtures.operationFinished.mockResolvedValue(false);
+  fixtures.removeWorkers.mockResolvedValue(undefined);
   directory = path.join(fixtures.root, id); await mkdir(directory, { recursive: true });
   await writeFile(path.join(directory, "job.json"), JSON.stringify({ id, createdAt: Date.now(), expiresAt: Date.now(), status: "starting",
     deploymentTarget: "managed-kubernetes", projectId: fixtures.projectId, registry: fixtures.registry, createAttempted: true }));
   await writeFile(path.join(directory, "kubernetes-state.json"), JSON.stringify({ jobId: id, projectId: fixtures.projectId, registry: fixtures.registry,
     clusterAttempted: false, namespaceAttempted: false, artifactIds: [first, second] }));
+});
+
+it("cleans up only job-owned workers and images in an existing customer cluster", async () => {
+  const clusterId = "bc69d6c5-1def-4e4c-b898-7692e4f6fead";
+  fixtures.existingCluster.mockResolvedValue({ id: clusterId, projectId: fixtures.projectId, name: "customer-cluster", status: "OBJECT_STATUS_RUNNING" });
+  const filename = path.join(directory, "kubernetes-state.json");
+  const state = JSON.parse(await readFile(filename, "utf8"));
+  Object.assign(state, { clusterOwnership: "existing", clusterId, workerPoolAttempted: true, clusterVerified: true });
+  await writeFile(filename, JSON.stringify(state));
+  await cleanupManagedKubernetes(id);
+  expect(fixtures.removeWorkers).toHaveBeenCalledWith(expect.objectContaining({ id: clusterId }), id, expect.any(AbortSignal));
+  expect(fixtures.removeCluster).not.toHaveBeenCalled();
+  expect(fixtures.cluster).not.toHaveBeenCalled();
+  expect(JSON.parse(await readFile(filename, "utf8"))).toMatchObject({ clusterOwnership: "existing", workerPoolAttempted: false, artifactIds: [] });
 });
 afterAll(async () => { await rm(fixtures.root, { recursive: true, force: true }); });
 it("journals partial image cleanup so a retry removes only remaining artifacts", async () => {

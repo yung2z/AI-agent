@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { UserBudgetSchema } from "./user-budget.js";
 
 export const RESOURCE_PROFILES = {
   small: { cpu: "0.2", memory: "512Mi", minInstances: 0, maxInstances: 1 },
@@ -7,8 +8,19 @@ export const RESOURCE_PROFILES = {
 const environment = z.record(z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), z.string().max(8192));
 const runtimeName = z.enum(["node", "python", "ruby", "go", "php", "java", "bun", "deno", "rust", "elixir", "gleam"]);
 export const DeploymentSettingsSchema = z.strictObject({
+  budget: UserBudgetSchema.optional(),
+  compute: z.enum(["container", "vm"]).default("container"),
   kind: z.enum(["auto", "frontend", "backend"]).default("auto"),
   staticDirectory: z.string().regex(/^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/).max(100).default("dist"),
+  staticHosting: z.enum(["container", "s3"]).default("container"),
+  staticTrafficGb: z.number().min(0.001).max(100000).default(10),
+  staticRequests: z.number().int().min(1).max(1000000000).default(100000),
+  bot: z.strictObject({
+    mode: z.enum(["webhook", "polling"]),
+    tokenVariable: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/).default("BOT_TOKEN"),
+    webhookPath: z.string().regex(/^\/[a-zA-Z0-9/_-]+$/).max(200).default("/telegram/webhook"),
+    secretVariable: z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/).default("TELEGRAM_WEBHOOK_SECRET"),
+  }).optional(),
   keepWarm: z.boolean().default(false),
   purpose: z.enum(["test", "production"]).default("test"),
   port: z.number().int().min(1025).max(65535).default(8080),
@@ -29,8 +41,10 @@ export const DeploymentSettingsSchema = z.strictObject({
 export type DeploymentSettings = z.infer<typeof DeploymentSettingsSchema>;
 export function deploymentSettings(input: unknown = {}): DeploymentSettings {
   const settings = DeploymentSettingsSchema.parse(input);
+  if (settings.compute === "vm" && settings.staticHosting === "s3") throw new Error("Выберите S3 или виртуальную машину для размещения приложения.");
   if (Object.keys(settings.env).length + Object.keys(settings.buildEnv).length + Object.keys(settings.runtimeVersions).length > 40) throw new Error("Не более 40 переменных приложения.");
-  for (const name of [...Object.keys(settings.env), ...Object.keys(settings.buildEnv), ...(settings.database ? [settings.database.connectionVariable] : [])]) {
+  for (const name of [...Object.keys(settings.env), ...Object.keys(settings.buildEnv), ...(settings.database ? [settings.database.connectionVariable] : []),
+    ...(settings.bot ? [settings.bot.tokenVariable, settings.bot.secretVariable] : [])]) {
     if (/^(?:CLOUDRU_|GIGACHAT_|LLM_|DOCKER_|BUILDKIT_|RAILPACK_|MISE_|NPM_CONFIG_|DEPLOY_POLICY_FILE$|NODE_OPTIONS$|LD_|PATH$|HOME$|PORT$|NODE_ENV$)/i.test(name)) throw new Error("Зарезервированная переменная приложения.");
   }
   if (Object.values(settings.env).some((value) => /[\r\n\x00]/.test(value))) throw new Error("Runtime-переменные должны быть однострочными.");
@@ -39,5 +53,10 @@ export function deploymentSettings(input: unknown = {}): DeploymentSettings {
   }
   if ([settings.startCommand, settings.testCommand, settings.database?.migrationCommand].some((command) => command && /[\x00-\x1f\x7f]/.test(command))) throw new Error("Недопустимая команда приложения.");
   if (settings.database && Object.hasOwn(settings.buildEnv, settings.database.connectionVariable)) throw new Error("Подключение БД нельзя передавать в сборку.");
+  if (settings.bot) {
+    if (settings.kind === "frontend" || settings.staticHosting === "s3" || settings.database) throw new Error("Бот должен размещаться как отдельное серверное приложение.");
+    if (settings.bot.tokenVariable === settings.bot.secretVariable || Object.hasOwn(settings.buildEnv, settings.bot.tokenVariable) || Object.hasOwn(settings.buildEnv, settings.bot.secretVariable)) throw new Error("Токен и секрет webhook должны быть отдельными runtime-переменными.");
+    settings.keepWarm = true;
+  }
   return settings;
 }

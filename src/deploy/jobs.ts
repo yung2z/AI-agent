@@ -4,15 +4,21 @@ import { z } from "zod";
 import { setTimeout as delay } from "node:timers/promises";
 import { runProcess } from "../sandbox/process.js";
 import { requireLinuxDocker } from "../sandbox/docker-availability.js";
+import { UserBudgetSchema } from "./user-budget.js";
 
 export const JobSchema = z.object({
+  budget: UserBudgetSchema.optional(),
   id: z.uuid(), status: z.enum(["preparing", "analyzing", "dependencies", "building", "awaiting-approval", "publishing", "starting", "completed", "failed", "cancelled", "cleanup-required", "built"]),
   createdAt: z.number(), expiresAt: z.number(), sourceIdentity: z.string().optional(), snapshotHash: z.string().optional(),
   image: z.string().optional(), service: z.string().optional(), projectId: z.uuid().optional(), registry: z.string().optional(),
   createAttempted: z.boolean().default(false), url: z.string().optional(), error: z.string().optional(),
   deployed: z.boolean().default(false),
   publishAttempted: z.boolean().default(false),
-  deploymentTarget: z.enum(["container-apps", "vm", "local-compose", "local-kubernetes", "managed-kubernetes"]).optional(),
+  deploymentTarget: z.enum(["container-apps", "vm", "local-compose", "local-kubernetes", "managed-kubernetes", "s3"]).optional(),
+  deploymentId: z.uuid().optional(), previousJobId: z.uuid().optional(),
+  serviceOwnerId: z.uuid().optional(),
+  replacedBy: z.uuid().optional(),
+  botUrl: z.string().regex(/^https:\/\/t\.me\/[a-zA-Z0-9_]{5,64}$/).optional(),
   planDigest: z.string().regex(/^[a-f0-9]{64}$/).optional(),
   monthlyInfrastructureKopecks: z.number().int().nonnegative().optional(),
   projectKey: z.string().regex(/^[a-f0-9]{64}$/).optional(), projectName: z.string().max(150).optional(),

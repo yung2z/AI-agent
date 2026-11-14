@@ -5,6 +5,7 @@ import type { ProjectAnalysis } from "../railpack.js";
 import { DeploymentPlanSchema, type DeploymentPlan } from "../domain/deployment-plan.js";
 
 export type DependencyEvidence = {
+  telegramBot?: boolean;
   postgres: { level: "none" | "weak" | "probable" | "explicit"; sources: string[] };
   multiService: { explicit: boolean; sources: string[] };
 };
@@ -70,6 +71,7 @@ export async function inspectDependencyEvidence(root: string): Promise<Dependenc
       if (!info.isFile() || !FILES.includes(name) && !isCode || ++visited > MAX_EVIDENCE_FILES) continue;
       const contents = await readBounded(full, info.size);
       if (!contents) continue;
+      if (/python-telegram-bot|node-telegram-bot-api|["'](?:telegraf|grammy|aiogram|telebot)["']|api\.telegram\.org/.test(contents)) evidence.set("telegram-bot", rel);
       if (/^(?:docker-)?compose\.(?:ya?ml)$/i.test(name)) {
         const services = composeServices(contents);
         if (services.some(({ image }) => {
@@ -98,7 +100,8 @@ export async function inspectDependencyEvidence(root: string): Promise<Dependenc
   const level: DependencyEvidence["postgres"]["level"] = explicit ? "explicit"
     : configuration ? "probable" : manifest ? "weak" : "none";
   const multiSources = [...evidence.entries()].filter(([key]) => key === "multi-compose-services").map(([, file]) => file);
-  return { postgres: { level, sources }, multiService: { explicit: multiSources.length > 0, sources: multiSources } };
+  return { postgres: { level, sources }, multiService: { explicit: multiSources.length > 0, sources: multiSources },
+    ...(evidence.has("telegram-bot") ? { telegramBot: true } : {}) };
 }
 
 export function createApplicationPlan(analysis: ProjectAnalysis, evidence: DependencyEvidence): DeploymentPlan {

@@ -1,4 +1,4 @@
-import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { cp, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
 import os from "node:os";
 import path from "node:path";
 import { randomBytes } from "node:crypto";
@@ -6,6 +6,8 @@ import { afterAll, describe, expect, it } from "vitest";
 import { runProcess } from "../src/sandbox/process.js";
 import { cleanupLocalCompose } from "../src/deploy/compose-local.js";
 import { stopLocalKubernetes } from "../src/deploy/kubernetes-local.js";
+import { watchCycle, type WatchState } from "../src/deploy/watch.js";
+import type { DeploymentJob } from "../src/deploy/jobs.js";
 
 const projectRoot = process.cwd();
 const example = path.join(projectRoot, "examples", "microservices");
@@ -17,7 +19,7 @@ async function removeTestDirectory(directory: string): Promise<void> {
   await rm(directory, { recursive: true, force: true });
 }
 
-async function assertTaskFlow(url: string): Promise<void> {
+async function assertTaskFlow(url: string): Promise<string> {
   const page = await fetch(url, { signal: AbortSignal.timeout(10_000) });
   expect(page.status).toBe(200);
   expect(await page.text()).toContain("Пять сервисов работают вместе");
@@ -34,6 +36,7 @@ async function assertTaskFlow(url: string): Promise<void> {
     await wait(500);
   }
   expect(completed).toMatchObject({ status: "completed", result: "frontend → API → queue → worker → PostgreSQL" });
+  return task.id;
 }
 
 async function assertWorkerEgressBlocked(target: "local-compose" | "local-kubernetes", jobId: string): Promise<void> {
@@ -55,6 +58,8 @@ async function runMicroservices(target: "local-compose" | "local-kubernetes"): P
   const tempDirectory = await mkdtemp(path.join(os.tmpdir(), "deploy-agent-microservices-"));
   tempDirs.push(tempDirectory);
   const runtimeFile = path.join(tempDirectory, "runtime-env.json");
+  const source = path.join(tempDirectory, "source");
+  await cp(example, source, { recursive: true });
   const stderrFile = path.join(tempDirectory, "cli-stderr.log");
   const dbPassword = randomBytes(24).toString("hex");
   const databaseUrl = `postgres://app:${dbPassword}@db:5432/app`;
@@ -64,7 +69,7 @@ async function runMicroservices(target: "local-compose" | "local-kubernetes"): P
     await writeFile(runtimeFile, JSON.stringify({
       api: { DATABASE_URL: databaseUrl }, worker: { DATABASE_URL: databaseUrl }, db: { POSTGRES_PASSWORD: dbPassword },
     }), { mode: 0o600 });
-    const stdout = await runProcess(process.execPath, [tsxCli, path.join(projectRoot, "src", "main.ts"), "deploy", example,
+    const stdout = await runProcess(process.execPath, [tsxCli, path.join(projectRoot, "src", "main.ts"), "deploy", source,
       "--target", target, "--runtime-env-file", runtimeFile, "--service", "frontend", "--port", "8080", "--yes", "--json"],
     { cwd: projectRoot, timeoutMs: 30 * 60_000, maxBytes: 1024 * 1024, stderrFile, label: `Полный запуск microservices на ${target}` });
     const result = JSON.parse(stdout) as { jobId: string; status: string; url: string; services: string[] };
@@ -72,7 +77,8 @@ async function runMicroservices(target: "local-compose" | "local-kubernetes"): P
     expect(result.status).toBe("completed");
     expect(result.url).toMatch(/^http:\/\/127\.0\.0\.1:\d+$/);
     expect(result.services).toEqual(["frontend", "api", "worker", "queue", "db"]);
-    await assertTaskFlow(result.url);
+    expect(await (await fetch(result.url)).text()).not.toContain("версия 2");
+    const taskId = await assertTaskFlow(result.url);
     await assertWorkerEgressBlocked(target, jobId);
 
     const jobDirectory = path.join(projectRoot, ".deploy-agent", "jobs", jobId);
@@ -85,7 +91,50 @@ async function runMicroservices(target: "local-compose" | "local-kubernetes"): P
       const contents = await readFile(path.join(jobDirectory, filename), "utf8").catch(() => "");
       expect(contents).not.toContain(dbPassword);
     }
+    if (process.env.RUN_UPDATE_TESTS === "1") {
+      const frontend = path.join(source, "frontend", "server.mjs");
+      const original = await readFile(frontend, "utf8");
+      await writeFile(frontend, original.replace("Пять сервисов работают вместе", "Пять сервисов работают вместе · версия 2"));
+      let output = "";
+      const watchState: WatchState = { failures: 0, healthy: null, attemptedSha: null, rolledBackJobId: null };
+      const deployed = JSON.parse(await readFile(path.join(jobDirectory, "job.json"), "utf8")) as DeploymentJob;
+      // Simulate the GitHub head advancing. The update itself uses the real CLI and changed local source.
+      await watchCycle({ ...deployed, sourceIdentity: `github:fixture/application@${"a".repeat(40)}` }, watchState, { autoUpdate: true }, {
+        check: async () => (await fetch(result.url)).ok,
+        head: async () => "b".repeat(40),
+        update: async () => {
+          output = await runProcess(process.execPath, [tsxCli, path.join(projectRoot, "src", "main.ts"), "update", result.url, "--yes", "--no-llm"],
+            { cwd: projectRoot, timeoutMs: 20 * 60_000, stderrFile: path.join(tempDirectory, "update-stderr.log"), label: "Автообновление работающего приложения" });
+        },
+        rollback: async () => { throw new Error("Unexpected rollback"); },
+        emit: async () => {},
+        save: () => writeFile(path.join(tempDirectory, "watch-state.json"), JSON.stringify(watchState)),
+      });
+      expect(watchState.attemptedSha).toBe("b".repeat(40));
+      const updated = JSON.parse(output) as { jobId: string; status: string; url: string };
+      expect(updated.status).toBe("completed");
+      expect(updated.url).toBe(result.url);
+      expect(await (await fetch(result.url)).text()).toContain("версия 2");
+      expect(await (await fetch(`${result.url}/api/tasks/${taskId}`)).json()).toMatchObject({ status: "completed" });
+      await assertTaskFlow(result.url);
+      await assertWorkerEgressBlocked(target, jobId);
+      const invalidRuntime = path.join(tempDirectory, "invalid-runtime.json");
+      await writeFile(invalidRuntime, JSON.stringify({ frontend: { PORT: "invalid" } }), { mode: 0o600 });
+      await expect(runProcess(process.execPath, [tsxCli, path.join(projectRoot, "src", "main.ts"), "update", result.url,
+        "--runtime-env-file", invalidRuntime, "--yes", "--no-llm"],
+      { cwd: projectRoot, timeoutMs: 10 * 60_000, stderrFile: path.join(tempDirectory, "rollback-stderr.log"), label: "Проверка возврата рабочей версии" })).rejects.toThrow();
+      expect(await (await fetch(result.url)).text()).toContain("версия 2");
+      expect(await (await fetch(`${result.url}/api/tasks/${taskId}`)).json()).toMatchObject({ status: "completed" });
+      await runProcess(process.execPath, [tsxCli, path.join(projectRoot, "src", "main.ts"), "watch", result.url, "--once"],
+        { cwd: projectRoot, timeoutMs: 30_000, label: "Проверка наблюдения за приложением" });
+      await runProcess(process.execPath, [tsxCli, path.join(projectRoot, "src", "main.ts"), "rollback", result.url, "--yes"],
+        { cwd: projectRoot, timeoutMs: 5 * 60_000, stderrFile: path.join(tempDirectory, "manual-rollback-stderr.log"), label: "Откат предыдущей версии" });
+      expect(await (await fetch(result.url)).text()).not.toContain("версия 2");
+      expect(await (await fetch(`${result.url}/api/tasks/${taskId}`)).json()).toMatchObject({ status: "completed" });
+    }
   } catch (error) {
+    const updateLog = await readFile(path.join(tempDirectory, "update-stderr.log"), "utf8").catch(() => "");
+    if (updateLog) console.error(updateLog.slice(-6000).split(dbPassword).join("[REDACTED]"));
     if (!jobId) {
       const diagnostics = await readFile(stderrFile, "utf8").catch(() => "");
       jobId = /Задание ([a-f0-9-]{36})\./.exec(diagnostics)?.[1];

@@ -43,6 +43,13 @@ it("admits a Railpack-selected non-npm manager without imposing an npm lockfile"
   expect(await inspectStack(root, { providers: ["node"], packageManager: "pnpm" })).toMatchObject({ stack: "node", testCommand: "pnpm test" });
 });
 
+it("uses the declared browser setup script without inventing dependency installation commands", async () => {
+  const root = await fixture({ "package.json": JSON.stringify({ scripts: { test: "vitest run", "test:browser:install": "playwright install chromium --with-deps" } }) });
+  expect(await inspectStack(root, { providers: ["node"], packageManager: "pnpm" })).toMatchObject({
+    testCommand: "pnpm test", testSetupCommand: "pnpm run test:browser:install",
+  });
+});
+
 it("detects build-on-start before building and offers only an existing plain server file", async () => {
   const root = await fixture({ "package.json": JSON.stringify({ scripts: { start: "npm run build && node src/server/index.js" } }), "src/server/index.js": "// server" });
   expect(await inspectStack(root, { providers: ["node"], packageManager: "npm" })).toMatchObject({ runtimeCommandCandidate: "node src/server/index.js" });
@@ -77,7 +84,7 @@ it("makes Python deployment depend on its test step and preserves virtualenv pat
   const plan = finalizeRailpackPlan({ steps: [{ name: "install", variables: { VIRTUAL_ENV: "/opt/venv" }, commands: [] }],
     deploy: { inputs: [{ step: "install", include: ["/opt/venv"] }, { local: true, include: ["."] }], startCommand: "uvicorn main:app" } }, "python -m unittest discover");
   expect(plan.steps[1]).toMatchObject({ name: "agent-tests", inputs: [{ step: "install" }, { local: true, include: ["."] }],
-    variables: { VIRTUAL_ENV: "/opt/venv" }, commands: [{ cmd: "python -m unittest discover" }] });
+    variables: { VIRTUAL_ENV: "/opt/venv" }, commands: [{ cmd: "env NODE_ENV=test VITEST_MAX_WORKERS=1 python -m unittest discover" }] });
   expect(plan.deploy.inputs).toContainEqual({ step: "agent-tests", include: ["/opt/venv"] });
   expect(() => finalizeRailpackPlan({ steps: [{ name: "install" }], deploy: {} }, "go test ./...")).toThrow("привязать");
 });

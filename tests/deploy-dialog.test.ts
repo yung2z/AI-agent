@@ -1,13 +1,28 @@
 import { afterEach, expect, it, vi } from "vitest";
-const mocks = vi.hoisted(() => ({ text: vi.fn(), password: vi.fn(), select: vi.fn(), confirm: vi.fn(), advice: vi.fn() }));
+const mocks = vi.hoisted(() => ({ text: vi.fn(), password: vi.fn(), select: vi.fn(), confirm: vi.fn(), advice: vi.fn(), preferences: vi.fn() }));
 vi.mock("@clack/prompts", () => ({ ...mocks, isCancel: (value: unknown) => typeof value === "symbol" }));
-vi.mock("../src/llm/client.js", () => ({ createLlmClient: () => ({ requestDeploymentAdvice: mocks.advice }) }));
+vi.mock("../src/llm/client.js", () => ({ createLlmClient: () => ({ requestDeploymentAdvice: mocks.advice, interpretDeploymentPreferences: mocks.preferences }) }));
 vi.mock("../src/config.js", () => ({ loadLlmConfig: () => ({}) }));
 import { configureDeployment } from "../src/ui/deploy-dialog.js";
 import { deploymentSettings } from "../src/deploy/settings.js";
 import { planningInput } from "./fixtures/planning-input.js";
 const analysis = { ...JSON.parse(planningInput).analysis, hasStartCommand: false, isStaticFrontend: false };
 afterEach(() => vi.resetAllMocks());
+
+it("uses freeform requirements to update the recommendation without repeating an answered cold-start question", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.advice.mockResolvedValue({ profile: "small", explanation: "Демо со сном", missing: [], questions: [
+    { topic: "purpose", text: "Для кого приложение?" }, { topic: "cold-start", text: "Важен быстрый ответ?" },
+  ] });
+  mocks.select.mockResolvedValueOnce("custom");
+  mocks.text.mockResolvedValueOnce("Демо для двадцати четырёх человек, можно засыпать");
+  mocks.preferences.mockResolvedValue({ purpose: "test", keepWarm: false, expectedRps: null, explanation: "Тест, допустим сон", clarification: null });
+  mocks.confirm.mockResolvedValue(false);
+  const result = await configureDeployment({ ...analysis, hasStartCommand: true }, deploymentSettings(), AbortSignal.timeout(1000), true, false, { advanced: false });
+  expect(result).toMatchObject({ purpose: "test", keepWarm: false, expectedRps: null });
+  expect(mocks.select).toHaveBeenCalledTimes(1);
+  expect(mocks.advice).toHaveBeenLastCalledWith(expect.any(Object), null, { purpose: "test", keepWarm: false });
+});
 
 it("asks for missing startup and detected variables, then applies the user's resource choice", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
@@ -78,4 +93,14 @@ it("keeps technical prompts and model limits out of basic mode while inferring t
   expect(result).toMatchObject({ port: 3000, profile: "small" });
   expect(mocks.text).not.toHaveBeenCalled(); expect(mocks.select).not.toHaveBeenCalled();
   expect(output.mock.calls.flat().join(" ")).not.toMatch(/токен|лимит.*LLM|HTTP-порт|vCPU/i);
+});
+
+it("asks about an uncertain application type and preserves the frontend output chosen by the user", async () => {
+  mocks.select.mockResolvedValueOnce("frontend");
+  mocks.text.mockResolvedValueOnce("build");
+  mocks.confirm.mockResolvedValue(false);
+  const result = await configureDeployment({ ...analysis, isStaticFrontend: null, hasStartCommand: true },
+    deploymentSettings(), AbortSignal.timeout(1000), false, false, { advanced: false });
+  expect(result).toMatchObject({ kind: "frontend", staticDirectory: "build" });
+  expect(mocks.select.mock.calls[0]![0].initialValue).toBe("auto");
 });

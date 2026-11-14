@@ -3,9 +3,31 @@ const mocks = vi.hoisted(() => ({ diagnose: vi.fn(), select: vi.fn(), text: vi.f
 vi.mock("../src/llm/client.js", () => ({ createLlmClient: () => ({ diagnoseDeployment: mocks.diagnose }) }));
 vi.mock("../src/config.js", () => ({ loadLlmConfig: () => ({}) }));
 vi.mock("@clack/prompts", () => ({ select: mocks.select, confirm: vi.fn(), text: mocks.text, password: vi.fn(), isCancel: () => false }));
-import { diagnoseInteractively } from "../src/ui/diagnose-dialog.js";
+import { diagnoseInteractively, explainComposeConfiguration } from "../src/ui/diagnose-dialog.js";
 import { deploymentSettings } from "../src/deploy/settings.js";
+import { z } from "zod";
 afterEach(() => { vi.restoreAllMocks(); vi.clearAllMocks(); });
+
+it("reports a rejected model answer as a format error instead of a connection outage", async () => {
+  const output = vi.spyOn(console, "error").mockImplementation(() => {});
+  const result = z.object({ hypotheses: z.array(z.string()).length(1) }).safeParse({ hypotheses: ["one", "two"] });
+  if (result.success) throw new Error("Invalid test fixture");
+  mocks.diagnose.mockRejectedValueOnce(result.error);
+  await explainComposeConfiguration("Compose bind mount rejected");
+  const text = output.mock.calls.flat().join(" ");
+  expect(text).toContain("проверку формата");
+  expect(text).not.toContain("Модель сейчас недоступна");
+});
+
+it("does not offer more expensive application resources for a builder OOM", async () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.diagnose.mockResolvedValue({ category: "resources", explanation: "Builder OOM", hypotheses: ["Builder memory"], suggestedChecks: ["memory"], environmentNames: [], nextAction: "review-resources" });
+  mocks.select.mockResolvedValue("stop");
+  await diagnoseInteractively({ stage: "build", attempt: 1, facts: {}, logExcerpt: "browser closed", buildResources: { memoryLimitMiB: 6144, oomKilled: true } }, deploymentSettings(), AbortSignal.timeout(1000));
+  const menu = mocks.select.mock.calls[0]![0];
+  expect(menu.initialValue).toBe("stop");
+  expect(menu.options.some((item: { value: string }) => item.value === "review-resources")).toBe(false);
+});
 
 it("asks the operator for the static output directory after a model suggestion", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});

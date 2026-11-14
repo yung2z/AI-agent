@@ -5,24 +5,28 @@ import { createLlmClient } from "../llm/client.js";
 import { loadLlmConfig } from "../config.js";
 import { hint } from "./project-prompt.js";
 import { DeploymentCancelledError, SafeModelError } from "../domain/errors.js";
+import { askDeploymentNumber, askDeploymentPreferences } from "./conversation.js";
 
 function answer<T>(value: T): Exclude<T, symbol> {
   if (isCancel(value)) throw new DeploymentCancelledError("Настройка деплоя отменена.");
   return value as Exclude<T, symbol>;
 }
 export async function configureDeployment(analysis: ProjectAnalysis, defaults: DeploymentSettings, signal: AbortSignal, llm = true, portProvided = false,
-  experience: { advanced: boolean; affordableProfiles?: DeploymentSettings["profile"][] } = { advanced: true }): Promise<DeploymentSettings> {
+  experience: { advanced: boolean; guided?: boolean; affordableProfiles?: DeploymentSettings["profile"][] } = { advanced: true }): Promise<DeploymentSettings> {
   const advanced = experience.advanced;
   console.error(`\nНайдено приложение: ${analysis.detectedFrameworks.join(" + ") || analysis.providers.join(", ")}.`);
   const common = { output: process.stderr, signal };
   const settings = deploymentSettings(defaults);
-  if (advanced) settings.kind = answer(await select({ ...common, message: "Что разворачиваем?",
-    initialValue: settings.kind !== "auto" ? settings.kind : analysis.isStaticFrontend || analysis.detectedFrameworks.includes("vite") ? "frontend" : "backend",
+  if (!experience.guided) {
+  const staticFrontend = analysis.isStaticFrontend === true || analysis.detectedFrameworks.includes("vite");
+  const unknownKind = analysis.isStaticFrontend == null && !staticFrontend && settings.kind === "auto";
+  if (advanced || unknownKind) settings.kind = answer(await select({ ...common, message: "Что разворачиваем?",
+    initialValue: settings.kind !== "auto" ? settings.kind : staticFrontend ? "frontend" : analysis.isStaticFrontend === false ? "backend" : "auto",
     options: [{ value: "frontend" as const, label: "Фронтенд: собрать статику и раздавать через веб-сервер" },
       { value: "backend" as const, label: "Backend: запустить HTTP-сервер найденного стека" },
       { value: "auto" as const, label: "Доверить определение Railpack" }] }));
-  else if (settings.kind === "auto") settings.kind = analysis.isStaticFrontend || analysis.detectedFrameworks.includes("vite") ? "frontend" : "backend";
-  if (advanced && settings.kind === "frontend") settings.staticDirectory = answer(await text({ ...common,
+  else if (settings.kind === "auto") settings.kind = staticFrontend ? "frontend" : "backend";
+  if (settings.kind === "frontend" && (advanced || unknownKind)) settings.staticDirectory = answer(await text({ ...common,
     message: "Каталог результата сборки", placeholder: "dist для Vite, build для CRA", defaultValue: settings.staticDirectory,
     validate: (value) => /^[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*$/.test(value?.trim() || settings.staticDirectory) ? undefined : "Относительный каталог без .., например dist." }));
   if (settings.kind === "backend" && analysis.portHints?.length) {
@@ -52,10 +56,8 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       placeholder: "Команда HTTP-сервера, слушающего 0.0.0.0 и выбранный PORT",
       validate: (value) => value?.trim() && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите команду запуска." }));
   }
-  const rps = advanced ? answer(await text({ ...common, message: "Ожидаемая нагрузка, запросов в секунду (можно пропустить)",
-    placeholder: "Например: 10; это ориентир для начальной конфигурации",
-    validate: (value) => !value || /^\d{1,7}$/.test(value) && Number(value) <= 1_000_000 ? undefined : "Целое число от 0 до 1000000." })) : "";
-  settings.expectedRps = rps ? Number(rps) : null;
+  settings.expectedRps = advanced ? await askDeploymentNumber({ field: "rps", message: "Ожидаемая нагрузка, запросов в секунду (можно пропустить)",
+    placeholder: "Например 24 или двадцать четыре запроса в секунду", optional: true, llm, signal }) : null;
   if (advanced && analysis.testCommandDetected === false && !settings.testCommand) {
     const command = answer(await text({ ...common, message: "Команда тестов проекта (пусто — тесты не предоставлены)", placeholder: "Команда будет выполнена внутри сборочного контейнера",
       validate: (value) => !value || value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Однострочная команда до 300 символов." }));
@@ -68,17 +70,43 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       const client = createLlmClient(loadLlmConfig());
       const advice = await client.requestDeploymentAdvice(analysis, settings.expectedRps);
       signal.throwIfAborted(); recommendation = advice.profile;
-      if (advanced) console.error(`Рекомендация: ${advice.explanation}`);
+      console.error(advice.explanation);
       const questions = advice.questions?.length ? advice.questions : [
         { topic: "purpose", text: "Это тестовый запуск или рабочее приложение?" },
         { topic: "cold-start", text: "Важен ли быстрый ответ после долгого простоя?" },
       ];
+      let freeformColdStart = false;
       for (const question of questions) {
-        if (question.topic === "purpose") settings.purpose = answer(await select({ ...common, message: advanced ? `${advice.questions?.length ? "Вопрос модели" : "Уточнение"}: ${question.text}` : "Для чего запускаете приложение?",
-          initialValue: settings.purpose, options: [{ value: "test" as const, label: "Тест / демо" }, { value: "production" as const, label: "Рабочее приложение" }] }));
+        if (question.topic === "purpose") {
+          const purpose = answer(await select({ ...common, message: question.text,
+            initialValue: settings.purpose, options: [{ value: "test", label: "Тест / демо" }, { value: "production", label: "Рабочее приложение" },
+              { value: "custom", label: "Описать задачу своими словами" }] }));
+          if (purpose === "custom") {
+            const preferences = await askDeploymentPreferences("Расскажите, для кого приложение и что важно при запуске", signal);
+            if (preferences.purpose) settings.purpose = preferences.purpose;
+            if (preferences.expectedRps !== null) settings.expectedRps = preferences.expectedRps;
+            if (preferences.keepWarm !== null && !settings.bot) { settings.keepWarm = preferences.keepWarm; freeformColdStart = true; }
+          } else settings.purpose = purpose;
+        }
         else {
+          if (settings.bot) {
+            settings.keepWarm = true;
+            console.error(hint("Для Telegram-бота сохраняем один постоянно работающий экземпляр. Его время работы входит в смету."));
+            continue;
+          }
+          if (freeformColdStart) continue;
           if (advanced) console.error(hint(question.text));
-          settings.keepWarm = answer(await confirm({ ...common, message: advanced ? "Держать 1 экземпляр постоянно? Это убирает холодный старт, но оплачивается и без запросов." : "Держать приложение постоянно готовым? Это дороже; иначе первое открытие после простоя может задержаться.", initialValue: settings.keepWarm }));
+          const coldStart = answer(await select({ ...common, message: question.text,
+            initialValue: settings.keepWarm ? "warm" : "sleep",
+            options: [{ value: "sleep", label: "Допустим сон. Первое открытие после простоя может задержаться" },
+              { value: "warm", label: "Держать постоянно готовым. Оплачивается и во время простоя" },
+              { value: "custom", label: "Объяснить своими словами" }] }));
+          if (coldStart === "custom") {
+            const preferences = await askDeploymentPreferences("Опишите, насколько важен быстрый ответ после простоя", signal);
+            if (preferences.keepWarm !== null) settings.keepWarm = preferences.keepWarm;
+            if (preferences.purpose) settings.purpose = preferences.purpose;
+            if (preferences.expectedRps !== null) settings.expectedRps = preferences.expectedRps;
+          } else settings.keepWarm = coldStart === "warm";
         }
       }
       if (questions.length) {
@@ -97,6 +125,11 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
     ] }));
   else settings.profile = recommendation;
   if (advanced) console.error(hint("RPS не гарантируется: итоговый размер уточняется нагрузочным тестом."));
+  }
+  if (experience.guided && settings.kind !== "frontend" && !analysis.hasStartCommand && !analysis.isStaticFrontend && !settings.startCommand) {
+    settings.startCommand = answer(await text({ ...common, message: "Railpack не нашёл запуск. Как запускать сервер?", placeholder: "Команда запуска из документации проекта",
+      validate: value => value?.trim() && value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите однострочную команду запуска." }));
+  }
   if (analysis.databaseHints.length && !settings.database) console.error(hint(`Найдены библиотеки внешних сервисов ${analysis.databaseHints.join(", ")}. При необходимости укажите подключения в переменных приложения.`));
   for (const variable of analysis.environmentVariables ?? []) {
     if(settings.database?.mode==='managed'&&variable.name===settings.database.connectionVariable)continue;

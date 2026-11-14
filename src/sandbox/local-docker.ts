@@ -1,5 +1,6 @@
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
+import { setTimeout as delay } from "node:timers/promises";
 import path from "node:path";
 import { z } from "zod";
 import { runProcess, type ProcessOptions } from "./process.js";
@@ -14,8 +15,16 @@ export const WORKER_IMAGE = "deploy-agent-worker:node22-railpack043-v1";
 export const RUNTIME_IMAGE = "node:22.23.4-bookworm-slim";
 export async function removeSandboxContainer(name: string): Promise<void> {
   if (!/^agent-(?:job|check|buildkit|probe)-[a-f0-9-]{36}$/.test(name)) throw new Error("Недопустимое имя контейнера очистки.");
-  const ids = await runProcess("docker", ["ps", "-aq", "--filter", `name=^/${name}$`], { timeoutMs: 15_000, label: "Проверка контейнера очистки" });
-  if (ids) await runProcess("docker", ["rm", "-fv", name], { timeoutMs: 30_000, label: "Очистка контейнера" });
+  const exists = async () => Boolean(await runProcess("docker", ["ps", "-aq", "--filter", `name=^/${name}$`],
+    { timeoutMs: 15_000, label: "Проверка контейнера очистки" }));
+  let lastError: unknown;
+  for (let attempt = 0; attempt < 3; attempt++) {
+    if (!await exists()) return;
+    try { await runProcess("docker", ["rm", "-fv", name], { timeoutMs: 30_000, label: "Очистка контейнера" }); }
+    catch (error) { lastError = error; }
+    await delay(500);
+  }
+  if (await exists()) throw lastError ?? new Error("Docker пока не подтвердил удаление временного контейнера.");
 }
 export function workerCreateArgs(job: SandboxJob): string[] {
   return ["create", "--platform", "linux/amd64", "--name", `agent-job-${job.id}`,

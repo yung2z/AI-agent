@@ -52,6 +52,15 @@ it("exchanges credentials, sends the configured model and reuses the access toke
   expect(JSON.parse(calls[1]!.body)).toMatchObject({ model: "GigaChat-3-Ultra", stream: false });
   expect(calls.every((call) => call.options.rejectUnauthorized === true)).toBe(true);
 });
+it("uses the provider structured response format for an application plan", async () => {
+  replies = [{ body: accessToken() }, { body: completion(JSON.stringify({
+    readFiles: [], components: null, entryService: null, healthPath: "/", notes: [], questions: [],
+  })) }];
+  await createLlmClient(config).prepareApplication({ configuration: {}, files: [], availableFiles: [], answers: [] });
+  const body = JSON.parse(calls[1]!.body);
+  expect(body.response_format).toMatchObject({ type: "json_schema", strict: true, schema: { type: "object" } });
+  expect(body.response_format.schema.properties).toHaveProperty("components");
+});
 
 it("refreshes an expired token before the next request", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });

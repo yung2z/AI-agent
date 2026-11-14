@@ -79,3 +79,21 @@ it("keeps inspect-only plans read-only even when managed database is selected",a
  expect(result.mode).toBe("inspect");expect(managedDeploy).not.toHaveBeenCalled();expect(d.publishImage).not.toHaveBeenCalled();
  expect(d.publisher.create).not.toHaveBeenCalled();
 });
+
+it("routes an explicit VM placement without inventing a database", async () => {
+ const d = deps();
+ managedDeploy.mockResolvedValue({ status: "completed", url: "https://203.0.113.1.sslip.io", image: "local:image", vmId: "vm-id" });
+ const result = await deployProject(source, { settings: { compute: "vm" }, approveManaged: async () => true }, d);
+ expect(result).toMatchObject({ status: "completed", url: "https://203.0.113.1.sslip.io" });
+ expect(managedDeploy.mock.calls[0]![0].settings.database).toBeUndefined();
+ expect(managedDeploy.mock.calls[0]![0].settings.compute).toBe("vm");
+ expect(d.publisher.create).not.toHaveBeenCalled();
+});
+
+it("rejects changed source before starting the builder or publishing cloud resources", async () => {
+ const d = deps();
+ await expect(deployProject(source, { expectedSnapshotHash: "old-snapshot" }, d)).rejects.toThrow("Репозиторий изменился");
+ expect(d.runner.create).not.toHaveBeenCalled();
+ expect(d.publishImage).not.toHaveBeenCalled();
+ expect(managedDeploy).not.toHaveBeenCalled();
+});

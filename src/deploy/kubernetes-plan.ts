@@ -2,12 +2,16 @@ import { createHash } from "node:crypto";
 import { parse } from "shell-quote";
 import type { ComposeApplicationPlan, ComposeServicePlan } from "./compose-plan.js";
 import type { RuntimeIdentity } from "../sandbox/runtime-identity.js";
+import { componentCommand } from "./component-command.js";
+import { isPublicAddress } from "./health.js";
+import { COMPONENT_RESOURCES } from "./component-resources.js";
 
 export interface KubernetesRenderOptions {
   publicServiceType?: "NodePort" | "LoadBalancer";
   volumeGiB?: number;
   storageClassName?: string;
   identities?: Record<string, RuntimeIdentity>;
+  revisionId?: string;
 }
 
 const DNS_LABEL = /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
@@ -72,6 +76,7 @@ export function renderKubernetesPlan(
   options: KubernetesRenderOptions = {},
 ): { resources: unknown[]; secrets: unknown[]; serviceOrder: string[] } {
   if (!DNS_LABEL.test(namespace)) fail("namespace должен быть DNS-именем длиной не более 63 символов.");
+  if (options.revisionId && !/^[a-f0-9-]{36}$/.test(options.revisionId)) fail("недопустимый идентификатор версии.");
   const names = Object.keys(plan.services);
   if (!names.length || names.length > 12 || !plan.services[entryService]) fail("план должен содержать HTTP-сервис и не более 12 компонентов.");
   if (!Number.isInteger(entryPort) || entryPort < 1 || entryPort > 65535 || !plan.services[entryService]!.ports.includes(entryPort)) fail("entryPort должен совпадать с внутренним портом HTTP-сервиса.");
@@ -121,6 +126,12 @@ export function renderKubernetesPlan(
   }
   for (const name of names) {
     const service = plan.services[name]!;
+    if (service.egressDestinations?.length) {
+      if (name !== "agent-api-egress" || service.egressDestinations.some(address => !/^\d+\.\d+\.\d+\.\d+$/.test(address) || !isPublicAddress(address))) fail("недопустимый адрес API.");
+      resources.push({ apiVersion: "networking.k8s.io/v1", kind: "NetworkPolicy", metadata: { name: "application-api-egress", namespace },
+        spec: { podSelector: { matchLabels: { "app.kubernetes.io/name": name } }, policyTypes: ["Egress"],
+          egress: [{ to: service.egressDestinations.map(address => ({ ipBlock: { cidr: `${address}/32` } })), ports: [{ protocol: "TCP", port: 443 }] }] } });
+    }
     const resourceName = k8sNameByService.get(name)!;
     const image = images[name]!;
     const identity = numericIdentity(users[name], image);
@@ -167,7 +178,9 @@ export function renderKubernetesPlan(
         targetPort: entryPort, protocol: "TCP", ...(options.publicServiceType === "LoadBalancer" ? {} : { nodePort: 30080 }) }], selector: { "app.kubernetes.io/name": resourceName } } });
     const container: Record<string, unknown> = {
       name: resourceName, image, imagePullPolicy: "IfNotPresent", ports: namedPorts.map(({ name: portName, port, protocol }) => ({ name: portName, containerPort: port, protocol })),
-      resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: { cpu: "500m", memory: "512Mi" } },
+      resources: { requests: { cpu: "50m", memory: "64Mi" }, limits: {
+        cpu: `${COMPONENT_RESOURCES[service.resourceProfile ?? "small"].cpu * 1000}m`,
+        memory: `${COMPONENT_RESOURCES[service.resourceProfile ?? "small"].memoryMiB}Mi` } },
       securityContext: { runAsNonRoot: true, runAsUser: identity.uid, runAsGroup: identity.gid, readOnlyRootFilesystem: true, allowPrivilegeEscalation: false, capabilities: { drop: ["ALL"] }, seccompProfile: { type: "RuntimeDefault" } },
       volumeMounts: [...mounts.map((entry) => entry.mount), { name: "tmp", mountPath: "/tmp" }, { name: "run", mountPath: "/run" },
         { name: "web-cache", mountPath: "/var/cache/nginx" },
@@ -179,9 +192,15 @@ export function renderKubernetesPlan(
       ...(service.workingDir === undefined ? {} : { workingDir: service.workingDir }),
       ...probe(service),
     };
+    if (service.initialization?.length) {
+      const prepared = componentCommand(service);
+      container.command = prepared.entrypoint;
+      container.args = prepared.command;
+    }
     resources.push({ apiVersion: "apps/v1", kind: "Deployment", metadata: { name: resourceName, namespace, labels: { "app.kubernetes.io/name": resourceName, "app.kubernetes.io/managed-by": "deploy-agent" } },
       spec: { replicas: 1, ...(mounts.length ? { strategy: { type: "Recreate" } } : { strategy: { type: "RollingUpdate", rollingUpdate: { maxSurge: 1, maxUnavailable: 0 } } }), selector: { matchLabels: { "app.kubernetes.io/name": resourceName } },
-        template: { metadata: { labels: { "app.kubernetes.io/name": resourceName } }, spec: { automountServiceAccountToken: false, serviceAccountName: "default", securityContext: { runAsNonRoot: true, runAsUser: identity.uid, runAsGroup: identity.gid, fsGroup: identity.gid, seccompProfile: { type: "RuntimeDefault" } },
+        template: { metadata: { labels: { "app.kubernetes.io/name": resourceName },
+          ...(options.revisionId ? { annotations: { "deploy-agent/revision": options.revisionId } } : {}) }, spec: { automountServiceAccountToken: false, serviceAccountName: "default", securityContext: { runAsNonRoot: true, runAsUser: identity.uid, runAsGroup: identity.gid, fsGroup: identity.gid, seccompProfile: { type: "RuntimeDefault" } },
           containers: [container], volumes: [...mounts.map((entry) => entry.volume), { name: "tmp", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
             { name: "run", emptyDir: { medium: "Memory", sizeLimit: "16Mi" } }, { name: "web-cache", emptyDir: { medium: "Memory", sizeLimit: "64Mi" } },
             ...(account ? [{ name: "identity", configMap: { name: `${resourceName}-identity`, defaultMode: 0o444 } }] : [])] } } } });

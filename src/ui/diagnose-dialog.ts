@@ -3,19 +3,34 @@ import { createLlmClient } from "../llm/client.js";
 import { loadLlmConfig } from "../config.js";
 import { validateDiagnosis, type DiagnosticEvidence, type RepairSettings } from "../deploy/diagnostics.js";
 import { deploymentSettings, type DeploymentSettings } from "../deploy/settings.js";
-import { DeploymentCancelledError, SafeModelError } from "../domain/errors.js";
+import { DeploymentCancelledError, InvalidModelJsonError, SafeModelError } from "../domain/errors.js";
 import { redactDiagnosticLog } from "../deploy/diagnostics.js";
+import { z } from "zod";
+import path from "node:path";
+import { writeJournal } from "../deploy/jobs.js";
 
-export async function explainComposeConfiguration(message: string): Promise<void> {
+export async function explainComposeConfiguration(message: string, signal?: AbortSignal, directory?: string): Promise<void> {
   console.error("Проверяем с моделью, как подготовить конфигурацию к размещению…");
   try {
     const diagnosis = validateDiagnosis(await createLlmClient(loadLlmConfig()).diagnoseDeployment({
       stage: "analysis", attempt: 1, facts: { configuration: "compose" },
       logExcerpt: redactDiagnosticLog(message, deploymentSettings()),
     }));
+    signal?.throwIfAborted();
+    if (directory) await writeJournal(path.join(directory, "compose-diagnosis.json"), { status: "completed", checkedAt: new Date().toISOString(), diagnosis });
     console.error(diagnosis.explanation);
     console.error("После исправления Compose-файла запустите деплой снова.");
-  } catch { console.error("Модель сейчас недоступна. Причина остановки указана в сообщении проверки Compose."); }
+  } catch (error) {
+    const invalid = error instanceof z.ZodError || error instanceof InvalidModelJsonError;
+    if (directory) await writeJournal(path.join(directory, "compose-diagnosis.json"), {
+      status: invalid ? "invalid-answer" : "unavailable",
+      checkedAt: new Date().toISOString(),
+      ...(error instanceof z.ZodError ? { issues: error.issues.map(issue => ({ path: issue.path, code: issue.code })).slice(0, 12) } : {}),
+      ...(error instanceof SafeModelError ? { message: redactDiagnosticLog(error.message, deploymentSettings()) } : {}),
+    }).catch(() => {});
+    console.error(invalid ? "Ответ модели не прошёл проверку формата. Причина остановки указана в сообщении проверки Compose."
+      : "Не удалось получить дополнительное объяснение. Причина остановки указана в сообщении проверки Compose.");
+  }
 }
 
 function answer<T>(value: T): Exclude<T, symbol> {
@@ -25,6 +40,7 @@ function answer<T>(value: T): Exclude<T, symbol> {
 export async function diagnoseInteractively(evidence: DiagnosticEvidence, settings: DeploymentSettings, signal: AbortSignal, advanced = true): Promise<RepairSettings | undefined> {
   console.error(`\nНе удалось завершить ${evidence.stage === "analysis" ? "анализ проекта" : evidence.stage === "build" ? "сборку" : "проверку запуска"}.${advanced ? ` Диагностика ${evidence.attempt}.` : " Ищем причину…"}`);
   if (evidence.process?.timedOut) console.error("Операция превысила отведённое время. Причину проверяем по журналу выполнения.");
+  if (evidence.buildResources?.oomKilled) console.error(`Сборщик исчерпал лимит памяти ${evidence.buildResources.memoryLimitMiB} МиБ. Для повторной сборки нужно проверить доступную память Docker и ограничения сборщика.`);
   const candidate = evidence.execution?.runtimeCommandCandidate;
   if (evidence.execution?.startupBuildDetected && candidate) {
     console.error(`Образ уже собран. Команда start повторно запускает сборку перед сервером. Найдена отдельная команда сервера: ${candidate}`);
@@ -51,15 +67,16 @@ export async function diagnoseInteractively(evidence: DiagnosticEvidence, settin
   if (evidence.stage === "analysis") {
     return answer(await confirm({ ...common, message: "Повторить анализ того же снимка? Если Railpack не поддерживает проект или манифест ошибочен, сначала исправьте исходники.", initialValue: false })) ? {} : undefined;
   }
+  const resourceReviewAllowed = evidence.stage === "health";
   const action = answer(await select({ ...common, message: "Следующее действие (предложение модели не выполняется без вашего выбора)",
-    initialValue: candidate ? "use-runtime-command" : ["ask-start-command", "review-resources", "review-runtime", "review-static-output"].includes(diagnosis.nextAction) ? diagnosis.nextAction : "stop",
+    initialValue: candidate ? "use-runtime-command" : ["ask-start-command", ...(resourceReviewAllowed ? ["review-resources"] : []), "review-runtime", "review-static-output"].includes(diagnosis.nextAction) ? diagnosis.nextAction : "stop",
     options: [{ value: "stop", label: "Остановиться и исправить проект" }, { value: "retry", label: "Повторить сборку и проверку" },
       ...(candidate ? [{ value: "use-runtime-command", label: `Запускать готовый сервер: ${candidate}` }] : []),
       { value: "ask-start-command", label: "Указать другую команду запуска" }, { value: "change-port", label: "Указать порт HTTP-сервера" },
       { value: "review-runtime", label: "Выбрать совместимую версию среды (Node.js, Python и другие)" },
       { value: "review-static-output", label: "Раздавать готовые статические файлы сайта" },
       { value: "ask-runtime-env", label: "Заполнить предложенные переменные приложения", disabled: !diagnosis.environmentNames.length },
-      { value: "review-resources", label: "Пересмотреть ресурсы (стоимость будет проверена перед деплоем)" }] }));
+      ...(resourceReviewAllowed ? [{ value: "review-resources", label: "Пересмотреть ресурсы приложения (стоимость будет проверена перед деплоем)" }] : [])] }));
   if (action === "stop") return;
   if (action === "review-static-output") {
     const directory = answer(await text({ ...common, message: "Каталог готовых файлов сайта", placeholder: "Например dist, build, _site или public",

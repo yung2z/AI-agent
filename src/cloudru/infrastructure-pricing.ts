@@ -8,6 +8,7 @@ export const INFRASTRUCTURE_PRICE_SOURCES = {
   postgres: "https://cloud.ru/documents/tariffs/evolution/managed-postgresql",
   kubernetes: "https://cloud.ru/documents/tariffs/evolution/managed-kubernetes",
   loadBalancer: "https://cloud.ru/documents/tariffs/evolution/load-balancer",
+  objectStorage: "https://cloud.ru/documents/tariffs/evolution/object-storage",
 } as const;
 type Source = typeof INFRASTRUCTURE_PRICE_SOURCES[keyof typeof INFRASTRUCTURE_PRICE_SOURCES];
 const Rate = z.strictObject({ name: z.string().min(1), nanoRubles: z.string().regex(/^\d{1,15}$/),

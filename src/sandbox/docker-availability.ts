@@ -4,7 +4,7 @@ export async function requireLinuxDocker(signal?: AbortSignal): Promise<void> {
   let operatingSystem: string;
   try {
     operatingSystem = await runProcess("docker", ["info", "--format", "{{.OSType}}"], {
-      timeoutMs: 15_000, label: "Проверка Docker", ...(signal ? { signal } : {}),
+      timeoutMs: 30_000, label: "Проверка Docker", ...(signal ? { signal } : {}),
     });
     // Some Docker CLI versions print a connection error but exit 0 with empty stdout.
     if (!["linux", "windows"].includes(operatingSystem)) throw new Error("Docker did not report a server OS");

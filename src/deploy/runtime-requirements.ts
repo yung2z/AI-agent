@@ -12,8 +12,9 @@ export async function requiredRuntimeVariables(root: string): Promise<string[]> 
       if (["node_modules", ".git", "dist", "build", ".venv"].includes(entry.name)) continue;
       const filename = path.join(directory, entry.name);
       if (entry.isDirectory()) await visit(filename, depth + 1);
-      else if (entry.isFile() && /\.[cm]?[jt]s$/.test(entry.name) && (await stat(filename)).size <= 256 * 1024) {
+      else if (entry.isFile() && /(?:\.[cm]?[jt]s|\.py)$/.test(entry.name) && (await stat(filename)).size <= 256 * 1024) {
         const source = await readFile(filename, "utf8");
+        for (const match of source.matchAll(/\bos\.environ\[\s*['"]([A-Z_][A-Z0-9_]*)['"]\s*\]/g)) required.add(match[1]!);
         const references = new Map<string, string>();
         for (const match of source.matchAll(/(?:const|let|var)\s+(\w+)\s*=\s*process\.env\.([A-Z_][A-Z0-9_]*)\s*;/g)) references.set(match[1]!, match[2]!);
         for (const match of source.matchAll(/if\s*\(\s*!\s*(\w+)\s*\)\s*\{?\s*throw\b/g)) {

@@ -30,6 +30,13 @@ it("extracts only selected deployment files while retaining link rejection for s
   expect(await readFile(path.join(root, "selected", "compose.yaml"), "utf8")).toBe("services: {}");
   await expect(extractArchive(file, path.join(root, "unsafe"), { maxBytes: 1000, source: true, sourcePaths: new Set(["fixture-link"]) })).rejects.toThrow("Ссылки");
 });
+it("omits repository agent configuration links without following them", async () => {
+  const file = await archive([{ name: ".agents/skills/framework", type: "symlink" },
+    { name: ".claude/skills/framework", type: "symlink" }, { name: "app.py", body: "print('ok')" }]);
+  await extractArchive(file, path.join(root, "source"), { maxBytes: 1000, source: true });
+  expect(await readFile(path.join(root, "source", "app.py"), "utf8")).toBe("print('ok')");
+  await expect(readFile(path.join(root, "source", ".agents", "skills", "framework"))).rejects.toThrow();
+});
 it("allows nested node_modules as regular artifact files", async () => {
   const name = "node_modules/a/node_modules/b/index.js";
   await extractArchive(await archive([{ name, body: "module.exports=1" }]), path.join(root, "out"), { maxBytes: 1000 });

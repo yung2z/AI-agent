@@ -43,7 +43,7 @@ export function authorizeDeployment(policyInput: DeploymentPolicy, config: Cloud
   if (llmUsage?.requests && (llmUsage.reservedKopecks === null || llmUsage.reservedKopecks > policy.maxLlmRubPerJob * 100)) throw new Error("Не подтверждён денежный лимит LLM.");
   if (!policy.allowedProjectIds.includes(config.projectId) || !policy.allowedRegistries.includes(config.registry)) throw new Error("Политика запрещает выбранный проект или реестр.");
   if (!policy.allowedProfiles.includes(settings.profile)) throw new Error("Политика запрещает выбранный профиль ресурсов.");
-  if (estimate.scenarios.continuous.totalKopecks + estimate.oneTime.registryInitialPullKopecks > policy.maxMonthlyInfrastructureRub * 100) throw new Error("План превышает месячный лимит инфраструктуры. Измените конфигурацию или политику владельца.");
+  if (estimate.monthlyContinuous.totalKopecks + estimate.oneTime.registryInitialPullKopecks > policy.maxMonthlyInfrastructureRub * 100) throw new Error("План превышает месячный лимит инфраструктуры. Измените конфигурацию или политику владельца.");
   // The digest binds exact settings (including secret values without exposing them), rates and policy.
   return createHash("sha256").update(JSON.stringify({ policy, project: config.projectId, registry: config.registry, settings, estimate })).digest("hex");
 }

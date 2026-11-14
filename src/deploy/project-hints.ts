@@ -9,7 +9,7 @@ import { runtimeCommandAfterBuild } from "./runtime-command.js";
 export type Stack = string;
 export interface StackProject {
   stack: Stack; detectedFrameworks: string[]; databaseHints: string[]; availableScripts: string[];
-  testCommand?: string; entrypoint?: string; runtimeCommandCandidate?: string;
+  testCommand?: string; testSetupCommand?: string; entrypoint?: string; runtimeCommandCandidate?: string;
 }
 async function text(root: string, name: string): Promise<string | undefined> {
   try {
@@ -55,10 +55,13 @@ async function inspectMetadata(root: string, analysis: Pick<ProjectAnalysis, "pr
     let runtimeCommandCandidate = runtimeCommandAfterBuild(manifest.scripts.start ?? "");
     if (runtimeCommandCandidate && !(await stat(path.join(root, runtimeCommandCandidate.slice(5))).catch(() => undefined))?.isFile()) runtimeCommandCandidate = undefined;
     const testCommand = manifest.scripts.test ? ({ npm: "npm test", pnpm: "pnpm test", yarn: "yarn test", bun: "bun run test" } as Record<string, string>)[manager ?? "npm"] : undefined;
+    const setupScript = ["test:setup", "test:browser:install"].find(name => Object.hasOwn(manifest.scripts, name));
+    const testSetupCommand = setupScript && testCommand ? `${manager ?? "npm"} run ${setupScript}` : undefined;
     return { stack, detectedFrameworks: ["express", "fastify", "koa", "@nestjs/core", "next", "react", "vite", "vue", "@angular/core", "astro", "svelte", "sveltekit"].filter((name) => Object.hasOwn(deps, name)),
       databaseHints: ["pg", "postgres", "@prisma/client", "prisma", "sequelize", "typeorm", "knex", "mysql", "mysql2", "mongodb", "mongoose", "redis", "ioredis", "sqlite3", "better-sqlite3"].filter((name) => Object.hasOwn(deps, name)),
       availableScripts: ["build", "start", "migrate"].filter((name) => Object.hasOwn(manifest.scripts, name)),
-      ...(testCommand ? { testCommand } : {}), ...(entrypoint ? { entrypoint } : {}), ...(runtimeCommandCandidate ? { runtimeCommandCandidate } : {}) };
+      ...(testCommand ? { testCommand } : {}), ...(testSetupCommand ? { testSetupCommand } : {}),
+      ...(entrypoint ? { entrypoint } : {}), ...(runtimeCommandCandidate ? { runtimeCommandCandidate } : {}) };
   }
   if (entrypoint) throw new Error("--entrypoint предназначен для Node.js; для другого языка используйте --start-command.");
   if (stack === "python") {

@@ -31,7 +31,7 @@ export async function resolveHealthAddresses(hostname: string, signal: AbortSign
   // VPN fake-IP ranges are not real destinations. Resolve only Cloud.ru's own public app domain
   // through a fixed HTTPS resolver, then apply the same public-IP checks and TLS pinning.
   const fake = (ip: string) => /^198\.(?:18|19)\./.test(ip) || /^2001:0*2:/i.test(ip);
-  if (/^[a-z0-9-]+\.containerapps\.ru$/.test(hostname) && addresses.length && addresses.every((entry) => fake(entry.address))) {
+  if ((/^[a-z0-9-]+\.(?:containerapps\.ru|s3-website\.cloud\.ru)$/.test(hostname) || hostname === "api.telegram.org") && addresses.length && addresses.every((entry) => fake(entry.address))) {
     try {
       const url = new URL("https://dns.google/resolve"); url.searchParams.set("name", hostname); url.searchParams.set("type", "A");
       url.searchParams.set("edns_client_subnet", "0.0.0.0/0");
@@ -60,6 +60,31 @@ export async function healthy(publicUrl: string, healthPath: string, signal: Abo
     }, (res) => { const ok = Boolean(res.statusCode && res.statusCode >= 200 && res.statusCode < 400); res.destroy(); resolve(ok); });
     req.on("error", () => resolve(false)); req.end();
   });
+}
+
+/** A harmless empty update checks both webhook authentication paths before registration. */
+export async function verifyTelegramWebhook(publicUrl: string, route: string, secret: string, signal: AbortSignal): Promise<void> {
+  const url = new URL(publicUrl);
+  if (url.protocol !== "https:" || !/^[a-z0-9-]+\.containerapps\.ru$/.test(url.hostname) || url.username || url.password || url.port || url.search || url.hash) throw new Error("Недопустимый адрес проверки webhook.");
+  const addresses = await resolveHealthAddresses(url.hostname, signal);
+  const address = addresses[0];
+  if (!address) throw new Error("Webhook пока недоступен по DNS.");
+  async function probe(value: string): Promise<number> {
+    return new Promise(resolve => {
+      const body = JSON.stringify({ update_id: 0 });
+      const req = request({ hostname: address!.address, family: address!.family, servername: url.hostname, port: 443,
+        path: validateHealthPath(route), method: "POST", rejectUnauthorized: true,
+        headers: { Host: url.hostname, "Content-Type": "application/json", "Content-Length": Buffer.byteLength(body),
+          "X-Telegram-Bot-Api-Secret-Token": value },
+        signal: AbortSignal.any([signal, AbortSignal.timeout(10000)]),
+      }, response => { const status = response.statusCode ?? 0; response.destroy(); resolve(status); });
+      req.on("error", () => resolve(0)); req.end(body);
+    });
+  }
+  const refused = await probe("deployment-agent-invalid-webhook-secret");
+  if (![401, 403].includes(refused)) throw new Error("Обработчик webhook должен отклонять запросы с неправильным X-Telegram-Bot-Api-Secret-Token кодом 401 или 403.");
+  const accepted = await probe(secret);
+  if (accepted < 200 || accepted >= 300) throw new Error("Обработчик webhook не принял проверочный запрос с правильным секретом.");
 }
 
 /** VM address comes from an ownership-checked provider response, not repository content. */

@@ -10,6 +10,15 @@ const diagnosis = { category: "configuration", explanation: "Restore the missing
   nextAction: "source-fix", environmentNames: [], suggestedChecks: ["source-files"] };
 afterEach(() => request.mockReset());
 
+it("accepts several bounded Compose hypotheses without falsely treating a valid model answer as unavailable", async () => {
+  request.mockResolvedValueOnce(JSON.stringify({ ...diagnosis, hypotheses: ["Development bind mount", "Host-specific configuration", "Portable deployment needs preparation"],
+    suggestedChecks: ["compose-configuration", "persistent-storage", "source-files", "startup-command"] }));
+  const result = await createLlmClient(config).diagnoseDeployment(evidence);
+  expect(result.hypotheses).toHaveLength(3);
+  expect(result.nextAction).toBe("source-fix");
+  expect(request).toHaveBeenCalledTimes(1);
+});
+
 it("asks once to repair invalid diagnosis JSON and retains configuration-only authority", async () => {
   request.mockResolvedValueOnce(JSON.stringify({ ...diagnosis, nextAction: "ask-runtime-env", environmentNames: ["INVENTED_SECRET"] }))
     .mockResolvedValueOnce(JSON.stringify(diagnosis));
@@ -33,4 +42,13 @@ it("passes trusted process outcome to the model alongside normalized project fac
   await createLlmClient(config).diagnoseDeployment({ stage: "build", attempt: 1, facts: JSON.parse(planningInput),
     logExcerpt: "Compiler still working", process: { timedOut: true, exitCode: null } });
   expect(JSON.parse(request.mock.calls[0]?.[1]).process).toEqual({ timedOut: true, exitCode: null });
+});
+
+it("passes bounded builder OOM evidence without rejecting the diagnosis before contacting the model", async () => {
+  const { planningInput } = await import("./fixtures/planning-input.js");
+  request.mockResolvedValue(JSON.stringify(diagnosis));
+  const buildResources = { memoryLimitMiB: 6144, oomKilled: true };
+  await createLlmClient(config).diagnoseDeployment({ stage: "build", attempt: 1, facts: JSON.parse(planningInput),
+    logExcerpt: "Browser connection closed", buildResources });
+  expect(JSON.parse(request.mock.calls[0]?.[1]).buildResources).toEqual(buildResources);
 });
