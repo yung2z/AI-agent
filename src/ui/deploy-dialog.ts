@@ -5,7 +5,7 @@ import { createLlmClient } from "../llm/client.js";
 import { loadLlmConfig } from "../config.js";
 import { hint } from "./project-prompt.js";
 import { DeploymentCancelledError, SafeModelError } from "../domain/errors.js";
-import { askDeploymentNumber, askDeploymentPreferences } from "./conversation.js";
+import { askDeploymentPreferences } from "./conversation.js";
 
 function answer<T>(value: T): Exclude<T, symbol> {
   if (isCancel(value)) throw new DeploymentCancelledError("Настройка деплоя отменена.");
@@ -56,8 +56,6 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       placeholder: "Команда HTTP-сервера, слушающего 0.0.0.0 и выбранный PORT",
       validate: (value) => value?.trim() && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите команду запуска." }));
   }
-  settings.expectedRps = advanced ? await askDeploymentNumber({ field: "rps", message: "Ожидаемая нагрузка, запросов в секунду (можно пропустить)",
-    placeholder: "Например 24 или двадцать четыре запроса в секунду", optional: true, llm, signal }) : null;
   if (advanced && analysis.testCommandDetected === false && !settings.testCommand) {
     const command = answer(await text({ ...common, message: "Команда тестов проекта (пусто — тесты не предоставлены)", placeholder: "Команда будет выполнена внутри сборочного контейнера",
       validate: (value) => !value || value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Однострочная команда до 300 символов." }));
@@ -124,7 +122,6 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       { value: "standard" as const, label: "Стандартный: 1 vCPU / 2 ГиБ" },
     ] }));
   else settings.profile = recommendation;
-  if (advanced) console.error(hint("RPS не гарантируется: итоговый размер уточняется нагрузочным тестом."));
   }
   if (experience.guided && settings.kind !== "frontend" && !analysis.hasStartCommand && !analysis.isStaticFrontend && !settings.startCommand) {
     settings.startCommand = answer(await text({ ...common, message: "Railpack не нашёл запуск. Как запускать сервер?", placeholder: "Команда запуска из документации проекта",

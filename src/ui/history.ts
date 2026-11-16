@@ -15,6 +15,14 @@ export async function printHistory(filter?: string, json = false): Promise<void>
     if (job.url && job.deployed) console.log(`Сайт: ${job.url}`);
     if (job.error) console.log(`Причина: ${job.error}`);
     console.log(`Журналы и настройки: ${directory}`);
+    const intent = await readFile(`${directory}/deployment-intent.json`, "utf8").catch((error: NodeJS.ErrnoException) => {
+      if (error.code === "ENOENT") return undefined;
+      throw error;
+    });
+    if (intent) {
+      const saved = JSON.parse(intent) as { conversationId?: string };
+      if (saved.conversationId) console.log(`Диалог: npm run dev -- conversation ${saved.conversationId}`);
+    }
     if (jobs.length === 1 && ["local-compose", "local-kubernetes"].includes(job.deploymentTarget ?? "")) {
       const contents = await readFile(`${directory}/application.json`, "utf8").catch((error: NodeJS.ErrnoException) => {
         if (error.code === "ENOENT") return undefined;

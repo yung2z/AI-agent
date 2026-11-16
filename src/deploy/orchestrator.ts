@@ -49,6 +49,7 @@ export interface DeploymentReview {
 }
 export interface DeployOptions {
   intentSummary?: string;
+  conversationId?: string;
   expectedSnapshotHash?: string;
   approveStatic?: (review: StaticReview, signal: AbortSignal) => Promise<boolean>;
   updateJobId?: string;
@@ -167,7 +168,7 @@ export async function deployProject(source: string, options: DeployOptions = {},
   const step = async (status: DeploymentJob["status"]) => { job.status = status; await saveJob(directory, job); await recordEvent(directory, status); options.onStep?.(status); };
   try {
     await mkdir(directory, { mode: 0o700 }); await saveJob(directory, job);
-    if (options.intentSummary) await writeFile(path.join(directory, "deployment-intent.json"), JSON.stringify({ summary: options.intentSummary }), { mode: 0o600 });
+    if (options.intentSummary) await writeFile(path.join(directory, "deployment-intent.json"), JSON.stringify({ summary: options.intentSummary, conversationId: options.conversationId }), { mode: 0o600 });
     if (options.updateJobId) {
       previous = (await loadJobs(jobsRoot)).find(({ job: saved }) => saved.id === options.updateJobId);
       if (!previous?.job.deployed || previous.job.status !== "completed" ||

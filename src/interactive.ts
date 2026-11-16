@@ -1,4 +1,6 @@
-import { hint, promptProject } from "./ui/project-prompt.js";
+import { hint, promptDeploymentRequest } from "./ui/project-prompt.js";
+import { collectDeploymentRequest, interactiveAction } from "./deploy/deployment-intake.js";
+import { showProjects } from "./ui/projects.js";
 import { runDeploymentCommand } from "./ui/deploy-command.js";
 import { maintenanceReference } from "./deploy/maintenance-request.js";
 import { runUpdateCommand } from "./ui/update-command.js";
@@ -9,14 +11,18 @@ import { DeploymentCancelledError } from "./domain/errors.js";
 
 export async function runInteractive(): Promise<void> {
   console.log("\nAI Deployment Agent · из репозитория в работающий сайт");
-  console.error(hint("Укажите проект → опишите пожелания или нажмите Enter → согласуйте план и стоимость → получите ссылку.\nИстория: npm run dev -- history · Подробный режим: deploy --advanced · q / Ctrl+C — выход.\n"));
+  console.error(hint("Опишите задачу и вставьте GitHub-ссылку одним сообщением → согласуйте план и стоимость → получите ссылку.\nВведите «проекты», чтобы посмотреть приложения, контекст или удалить деплой.\nИстория: npm run dev -- history · Подробный режим: deploy --advanced · q / Ctrl+C — выход.\n"));
   while (true) {
-    const project = await promptProject(true);
-    if (!project) return;
+    const request = await promptDeploymentRequest();
+    if (!request) return;
     try {
-      const reference = maintenanceReference(project);
+      if (interactiveAction(request) === "projects") { await showProjects(); continue; }
+      const reference = maintenanceReference(request);
       if (reference) await runUpdateCommand(reference);
       else {
+        const intake = await collectDeploymentRequest(request, promptDeploymentRequest);
+        if (!intake) continue;
+        const project = intake.source;
         const projectKey = projectIdentity(project).projectKey;
         const jobs = (await loadJobs()).filter(({ job }) => job.projectKey === projectKey && job.deployed && job.status === "completed");
         if (jobs.length) {
@@ -26,7 +32,7 @@ export async function runInteractive(): Promise<void> {
           if (isCancel(choice)) continue;
           if (choice !== "new") { await runUpdateCommand(choice); continue; }
         }
-        await runDeploymentCommand(project);
+        await runDeploymentCommand(project, { initialRequest: intake.request });
       }
     }
     catch (error) {

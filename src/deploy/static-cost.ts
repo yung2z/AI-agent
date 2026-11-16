@@ -25,6 +25,6 @@ export function estimateStaticSite(input: InfrastructureTariff, bytes: number, f
     bytes, previousBytes, files, trafficGb, requests, storageClass, monthly, monthlyKopecks: monthly.reduce((sum, line) => sum + line.kopecks, 0), uploadKopecks,
     periodHours, period, periodKopecks: period.reduce((sum, line) => sum + line.kopecks, 0),
     assumptions: ["Оценка по платным ставкам без вычета бесплатных объёмов и бонусов.",
-      "Для хранения зарезервированы две версии сайта. Трафик и число запросов заданы пользователем и могут измениться."] };
+      `Для хранения зарезервированы две версии сайта. В расчёте приняты ${trafficGb} ГБ трафика и ${requests} GET-запросов в месяц; фактическое использование может измениться.`] };
 }
 export type StaticEstimate = ReturnType<typeof estimateStaticSite>;

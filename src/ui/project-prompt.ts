@@ -37,3 +37,12 @@ export async function promptProject(maintenance = false): Promise<string | undef
   const project = normalizeProject(answer);
   return project.toLowerCase() === "q" ? undefined : project;
 }
+
+export async function promptDeploymentRequest(message = "Что хотим задеплоить и как? Жду ссылку на GitHub и ваши пожелания."): Promise<string | undefined> {
+  const answer = await text({ message,
+    placeholder: "Хочу на S3 https://github.com/mdn/todo-react, до 100 ₽ на месяц · проекты — список",
+    output: stderr, input: stdin,
+    validate: value => !value?.trim() ? "Опишите задачу, пришлите ссылку или введите «проекты»." : value.length > 4000 ? "Сократите сообщение до 4000 символов." : undefined });
+  if (isCancel(answer) || answer.trim().toLowerCase() === "q") return undefined;
+  return answer.trim();
+}

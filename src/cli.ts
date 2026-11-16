@@ -24,6 +24,8 @@ import { redactDiagnosticLog } from "./deploy/diagnostics.js";
 import { CloudruPublisher } from "./cloudru/deploy.js";
 import { confirm, isCancel } from "@clack/prompts";
 import { watchDeployment } from "./deploy/watch.js";
+import { readConversationJournal } from "./deploy/conversation-journal.js";
+import { showProjects } from "./ui/projects.js";
 
 interface ProjectOptions {
   railpackPath?: string;
@@ -125,6 +127,13 @@ export function createProgram(): Command {
     .option("--port <number>", "Обновлённый внутренний порт входного сервиса")
     .description("Получить изменения из исходного репозитория и обновить приложение")
     .action((reference: string, options: DeployCommandOptions) => runUpdateCommand(reference, options));
+  program.command("conversation").argument("<id>", "ID сохранённого диалога")
+    .description("Показать сообщения пользователя и ответы агента")
+    .action(async (id: string) => {
+      const journal = await readConversationJournal(id);
+      console.log(`Диалог ${journal.id} · ${journal.status}\nПроект ${journal.source}`);
+      for (const message of journal.messages) console.log(`\n${message.role === "user" ? "Вы" : "Агент"}\n${message.content}`);
+    });
   program.command("history")
     .argument("[project]", "Имя проекта, ключ проекта или UUID деплоя")
     .option("--json", "Вывести сохранённые сведения в JSON")
@@ -224,6 +233,9 @@ export function createProgram(): Command {
       const source = repository ?? await promptProject(); if (!source) return;
       await runDeploymentCommand(source, options);
     });
+
+  program.command("projects").description("Открыть список приложений: информация, контекст и удаление")
+    .action(async () => { await showProjects(); });
 
   program.command("deployments")
     .description("Показать опубликованные приложения и задания, ожидающие очистки")

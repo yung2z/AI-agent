@@ -8,6 +8,16 @@ const image = `test.cr.cloud.ru/agent-${job}@sha256:${"a".repeat(64)}`;
 const json = (value: unknown, status = 200) => new Response(JSON.stringify(value), { status, headers: { "Content-Type": "application/json" } });
 const app = { id: "1bac6a3c-ea31-4c8a-87a2-2375722bd502", name, description: `deploy-agent-job:${job}`, configuration: { ingress: { publicUri: "https://app.example.com" } } };
 
+it("reports provider state and refuses another application's state", async () => {
+  const mock = vi.fn().mockResolvedValueOnce(json({ access_token: "token" }))
+    .mockResolvedValueOnce(json({ ...app, status: "running" }))
+    .mockResolvedValueOnce(json({ ...app, description: "other" }));
+  vi.stubGlobal("fetch", mock);
+  const publisher = new CloudruPublisher(config);
+  expect(await publisher.status(name, job, AbortSignal.timeout(5000))).toEqual({ exists: true, status: "running" });
+  await expect(publisher.status(name, job, AbortSignal.timeout(5000))).rejects.toThrow("не принадлежит");
+});
+
 it("creates a new fixed-resource service using IAM token, not the key secret", async () => {
   const mock = vi.fn().mockResolvedValueOnce(json({ access_token: "temporary-token" }))
     .mockResolvedValueOnce(json({}, 404)).mockResolvedValueOnce(json({ resourceId: "service-id" }))

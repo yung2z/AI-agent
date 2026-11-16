@@ -27,7 +27,9 @@ import { discussDeployment } from "./deployment-intent-dialog.js";
 
 export interface DeployCommandOptions {
   guided?: boolean;
+  initialRequest?: string;
   intentSummary?: string;
+  conversationId?: string;
   expectedSnapshotHash?: string;
   updateJobId?: string;
   savedSettings?: import("../deploy/settings.js").DeploymentSettings;
@@ -62,6 +64,7 @@ export async function runDeploymentCommand(source: string, options: DeployComman
   if (options.target?.startsWith("local-")) console.error(hint("Включён проверочный запуск на компьютере разработчика. Бюджет сохранится в плане приложения."));
   if (options.target === "local-compose" || options.target === "local-kubernetes" || options.target === "managed-kubernetes") {
     const result = await deployLocalCompose(source, {
+      ...(options.conversationId ? { conversationId: options.conversationId } : {}),
       ...(options.intentSummary ? { intentSummary: options.intentSummary } : {}),
       ...(options.expectedSnapshotHash ? { expectedSnapshotHash: options.expectedSnapshotHash } : {}),
       ...(options.composeFile ? { composeFile: options.composeFile } : {}),
@@ -128,6 +131,7 @@ export async function runDeploymentCommand(source: string, options: DeployComman
     settings = deploymentSettings({ ...settings, appDirectory: directory || "." });
   }
   const result = await deployProject(source, {
+    ...(options.conversationId ? { conversationId: options.conversationId } : {}),
     ...(options.intentSummary ? { intentSummary: options.intentSummary } : {}),
     ...(options.expectedSnapshotHash ? { expectedSnapshotHash: options.expectedSnapshotHash } : {}),
     ...(options.updateJobId ? { updateJobId: options.updateJobId } : {}),

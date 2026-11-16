@@ -46,6 +46,7 @@ const stateSchema = z.strictObject({ jobId: z.uuid(), entryService: serviceName,
   services: z.array(serviceName).min(1).max(12), volumes: z.array(serviceName).max(24), images: z.array(z.string()).max(12) });
 export interface ComposeLocalOptions {
   intentSummary?: string;
+  conversationId?: string;
   expectedSnapshotHash?: string;
   composeFile?: string; service?: string; port?: number; healthPath?: string;
   runtimeEnvFile?: string; buildOnly?: boolean;
@@ -371,7 +372,7 @@ export async function deployLocalCompose(sourceInput: string, options: ComposeLo
     }
     await mkdir(directory, { recursive: true, mode: 0o700 });
     await saveJob(directory, job);
-    if (options.intentSummary && !options.resumeJobId) await writeFile(path.join(directory, "deployment-intent.json"), JSON.stringify({ summary: options.intentSummary }), { mode: 0o600 });
+    if (options.intentSummary && !options.resumeJobId) await writeFile(path.join(directory, "deployment-intent.json"), JSON.stringify({ summary: options.intentSummary, conversationId: options.conversationId }), { mode: 0o600 });
     await requireLinuxDocker(signal);
     if (options.kubernetes || options.managedKubernetes) await runProcess("kubectl", ["version", "--client", "--output=json"], { signal, label: "Проверка kubectl" });
     else await runProcess("docker", ["compose", "version"], { signal, label: "Проверка Docker Compose" });

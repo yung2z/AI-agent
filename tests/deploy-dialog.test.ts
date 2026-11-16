@@ -26,31 +26,32 @@ it("uses freeform requirements to update the recommendation without repeating an
 
 it("asks for missing startup and detected variables, then applies the user's resource choice", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
-  mocks.text.mockResolvedValueOnce("3000").mockResolvedValueOnce("/").mockResolvedValueOnce("node server.js").mockResolvedValueOnce("20").mockResolvedValueOnce("https://api.example.com");
+  mocks.text.mockResolvedValueOnce("3000").mockResolvedValueOnce("/").mockResolvedValueOnce("node server.js").mockResolvedValueOnce("https://api.example.com");
   mocks.password.mockResolvedValueOnce("application-secret");
   mocks.select.mockResolvedValueOnce("backend").mockResolvedValueOnce("production").mockResolvedValueOnce("small"); mocks.confirm.mockResolvedValue(false);
   mocks.advice.mockResolvedValue({ profile: "standard", explanation: "Требуется проверка нагрузки.", missing: [] });
   const result = await configureDeployment({ ...analysis, environmentVariables: [
     { name: "VITE_API_URL", phase: "build" }, { name: "APP_TOKEN", phase: "runtime" },
   ] }, deploymentSettings(), AbortSignal.timeout(1000));
-  expect(result).toMatchObject({ port: 3000, startCommand: "node server.js", expectedRps: 20, profile: "small",
+  expect(result).toMatchObject({ port: 3000, startCommand: "node server.js", expectedRps: null, profile: "small",
     env: { APP_TOKEN: "application-secret" }, buildEnv: { VITE_API_URL: "https://api.example.com" } });
-  expect(mocks.advice).toHaveBeenCalledWith(expect.objectContaining({ hasStartCommand: false }), 20);
-  expect(mocks.advice).toHaveBeenLastCalledWith(expect.any(Object), 20, { purpose: "production", keepWarm: false });
+  expect(mocks.advice).toHaveBeenCalledWith(expect.objectContaining({ hasStartCommand: false }), null);
+  expect(mocks.advice).toHaveBeenLastCalledWith(expect.any(Object), null, { purpose: "production", keepWarm: false });
   expect(JSON.stringify(mocks.advice.mock.calls)).not.toContain("application-secret");
   expect(mocks.text.mock.calls.find(([options]) => options.message.startsWith("HTTP-порт"))![0].validate("")).toBeUndefined();
   expect(mocks.text.mock.calls.find(([options]) => options.message.startsWith("Путь HTTP"))![0].validate("")).toBeUndefined();
 });
 
 it("continues without LLM when disabled and skips startup questions for a static frontend", async () => {
-  mocks.text.mockResolvedValueOnce("dist").mockResolvedValueOnce("8080").mockResolvedValueOnce("/").mockResolvedValueOnce("");
+  mocks.text.mockResolvedValueOnce("dist").mockResolvedValueOnce("8080").mockResolvedValueOnce("/");
   mocks.select.mockResolvedValueOnce("frontend").mockResolvedValueOnce("small"); mocks.confirm.mockResolvedValue(false);
   const result = await configureDeployment({ ...analysis, isStaticFrontend: true }, deploymentSettings(), AbortSignal.timeout(1000), false);
-  expect(result.startCommand).toBeUndefined(); expect(mocks.text).toHaveBeenCalledTimes(4); expect(mocks.advice).not.toHaveBeenCalled();
+  expect(result.startCommand).toBeUndefined(); expect(mocks.text).toHaveBeenCalledTimes(3); expect(mocks.advice).not.toHaveBeenCalled();
+  expect(mocks.text.mock.calls.some(([options]) => /RPS|запросов в секунду/i.test(options.message))).toBe(false);
 });
 
 it("lets users choose public build variables for any stack and keeps tokens runtime-only", async () => {
-  mocks.text.mockResolvedValueOnce("8080").mockResolvedValueOnce("/").mockResolvedValueOnce("")
+  mocks.text.mockResolvedValueOnce("8080").mockResolvedValueOnce("/")
     .mockResolvedValueOnce("PUBLIC_API_URL, API_TOKEN").mockResolvedValueOnce("https://example.com");
   mocks.select.mockResolvedValueOnce("backend").mockResolvedValueOnce("small").mockResolvedValueOnce("build").mockResolvedValueOnce("runtime");
   mocks.confirm.mockResolvedValue(true); mocks.password.mockResolvedValue("runtime-secret");
