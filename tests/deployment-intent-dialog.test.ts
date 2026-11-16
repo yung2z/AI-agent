@@ -29,3 +29,18 @@ it("analyzes immediately and sends the complete entry brief to LangGraph without
   expect(mocks.finish).toHaveBeenCalledWith("accepted");
   expect(mocks.record).toHaveBeenCalledWith([{ role: "user", content: "Хочу на S3 https://github.com/mdn/todo-react до 100 на месяц" }], null);
 });
+
+it("shows a consultation response when placement is unchanged and the model uses explanation", async () => {
+  const output = vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.inspect.mockResolvedValue({ snapshotHash: "hash", evidence: { compose: false } });
+  const settings = deploymentSettings({ staticHosting: "s3", budget: { amountRub: 100, periodHours: 744 } });
+  mocks.negotiate.mockImplementation(async (_e, _initial, _settings, callbacks) => {
+    const proposal = { target: "s3", explanation: "Предлагаю S3.", answer: null };
+    callbacks.present(proposal, settings);
+    callbacks.present({ ...proposal, explanation: "Контейнер запускает веб-сервер, S3 раздаёт файлы." }, settings);
+    return { target: "s3", summary: "Статический сайт", settings };
+  });
+  await discussDeployment("https://github.com/mdn/todo-react", { initialRequest: "Чем отличается контейнер?" });
+  expect(output).toHaveBeenCalledWith("\nКонтейнер запускает веб-сервер, S3 раздаёт файлы.");
+  expect(output.mock.calls.filter(([line]) => String(line).includes("┌"))).toHaveLength(1);
+});

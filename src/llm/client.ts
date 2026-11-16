@@ -97,8 +97,15 @@ export function createLlmClient(config: LlmConfig) {
   return {
     async proposeDeploymentIntent(evidence: DeploymentIntentEvidence, messages: ConversationMessage[], current: DeploymentSettings, agreed: IntentProposal | null = null) {
       const { env, buildEnv, expectedRps, ...preferences } = current;
-      const input = JSON.stringify({ evidence, messages: messages.filter(message => message.content.trim()).map(message => ({ role: message.role, content: conversationAnswer(message.content, 4000) })),
-        agreed, current: preferences, containerProfiles: RESOURCE_PROFILES, runtimeVariableNames: Object.keys(env), publicBuildVariableNames: Object.keys(buildEnv) });
+      const modelBudget = (budget: { amountRub: number | null; periodHours: number | null } | null | undefined) => budget ? {
+        amountRub: budget.amountRub, period: budget.periodHours === null ? null : { unit: "hour", count: budget.periodHours },
+      } : null;
+      const { budgetDraft, expectedRps: agreedRps, ...agreedPreferences } = agreed ?? { budgetDraft: null, expectedRps: null };
+      const conversation = messages.filter(message => message.content.trim()).map(message => ({ role: message.role, content: conversationAnswer(message.content, 4000) }));
+      const input = JSON.stringify({ evidence,
+        agreed: agreed ? { ...agreedPreferences, budget: modelBudget(agreed.budget ?? budgetDraft) } : null,
+        current: { ...preferences, budget: modelBudget(preferences.budget) }, containerProfiles: RESOURCE_PROFILES, runtimeVariableNames: Object.keys(env), publicBuildVariableNames: Object.keys(buildEnv),
+        messages: conversation, latestUserMessage: conversation.filter(message => message.role === "user").at(-1)?.content ?? "" });
       if (Buffer.byteLength(input) > 48_000) throw new SafeModelError("Диалог слишком большой. Начните новый план с кратким описанием требований.");
       return normalizeIntentProposal(await requestJson(
         "Ты консультант по размещению приложений в Cloud.ru. Сопоставляй факты анализа проекта с пожеланиями пользователя. "
@@ -109,6 +116,11 @@ export function createLlmClient(config: LlmConfig) {
         + "Различай роли user и assistant: предложение ассистента не означает согласие пользователя. Учитывай короткие ответы, опечатки и ошибочную раскладку. "
         + "Верни актуальный план по схеме. Вопрос задавай только про необходимые неизвестные требования. Не проси подтверждать уже выбранные параметры. "
         + "Если последнее user-сообщение содержит вопрос, запиши прямой ответ в answer, даже если план не изменился. Иначе answer=null. "
+        + "Пользователь может советоваться на любом шаге, в том числе вместо ответа на вопрос о бюджете, порте или БД. Сначала ответь на его вопрос в answer, сохрани известные требования, затем уточни только оставшиеся обязательные сведения. "
+        + "Просьбы 'можно по-другому?', 'какие ещё варианты?', 'не хочу на S3' означают просьбу пересмотреть предложение. Предложи другую совместимую альтернативу из availableTargets с объяснением отличий. Для статического frontend после S3 обычно подходит Container Apps с веб-сервером. "
+        + "При явном отказе от текущего размещения поменяй target в новом предложении и не предлагай отвергнутый вариант снова, пока пользователь сам к нему не вернётся. При вопросе 'чем отличается?' объясни различия без автоматической смены target. "
+        + "Обсуждение альтернатив сохраняет бюджет, срок и остальные пожелания. Если совместимых альтернатив нет, объясни конкретное ограничение текущего исполнителя и уточни, какое требование можно изменить. "
+        + "latestUserMessage — последнее пожелание пользователя. Ответ должен прежде всего обработать его. agreed и current описывают прежний план, который пользователь сейчас может отвергать. При отказе от S3 верни target=container-apps, если этот вариант подходит по evidence, и объясни новый вариант. "
         + "При 'не знаю' и пустом запросе предложи подходящий target самостоятельно по анализу, затем уточни бюджет. "
         + "target выбирай только из availableTargets. S3 подходит только для подтверждённой статической сборки без SSR, backend и бота. "
         + "Container Apps — один HTTP-контейнер, включая сервер, раздающий frontend. VM — один контейнер на отдельной виртуальной машине с возможностью подключения PostgreSQL. "
@@ -127,7 +139,7 @@ export function createLlmClient(config: LlmConfig) {
         + "budget — только явно выделенный пользователем общий лимит в рублях и срок period={unit,count}, включая числительные словами. "
         + "Если известна только сумма, верни budget={amountRub:сумма,period:null}. Если известен только срок, верни amountRub:null и известный period. "
         + "Срок возвращай в исходных единицах: семнадцать дней — {unit:day,count:17}, две недели — {unit:week,count:2}. Часы вычислит контроллер. "
-        + "Сумма без срока или 'немного' требуют question. Если используешь current.budget.periodHours, верни period={unit:hour,count:это число}. Не подменяй бюджет тарифной ставкой. "
+        + "Сумма без срока или 'немного' требуют question. Согласованный бюджет передан в том же формате amountRub и period, что требуется в ответе. Не подменяй бюджет тарифной ставкой. "
         + "Если бюджет уже в current, не спрашивай повторно. Порт бери из пожеланий или portHints, иначе 8080. Для Compose оставь port=null, если внутренний порт конкретного входного компонента ещё не установлен. "
         + "portExplicit=true только при явно заданном пользователем порте. Порт из файлов сам по себе не является требованием пользователя. "
         + "Текущий HTTP-исполнитель поддерживает внутренние порты 1025–65535. Если запрошен иной порт, предложи поддерживаемый порт через question, port=null. "

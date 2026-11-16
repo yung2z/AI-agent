@@ -10,6 +10,30 @@ const diagnosis = { category: "configuration", explanation: "Restore the missing
   nextAction: "source-fix", environmentNames: [], suggestedChecks: ["source-files"] };
 afterEach(() => request.mockReset());
 
+it("sends agreed and partial budgets in the same format expected in model replies", async () => {
+  const { normalizeIntentProposal } = await import("../src/deploy/deployment-intent.js");
+  const { deploymentSettings } = await import("../src/deploy/settings.js");
+  const response = { explanation: "Можно запустить веб-сервер в Container Apps.", question: null,
+    target: "container-apps", kind: "frontend", budget: { amountRub: 500, period: { unit: "week", count: 2 } },
+    port: null, healthPath: null, staticDirectory: null, keepWarm: null, purpose: null, database: null, botMode: null };
+  request.mockResolvedValue(JSON.stringify(response));
+  const agreed = normalizeIntentProposal(response);
+  await createLlmClient(config).proposeDeploymentIntent({ analysis: null, compose: false, files: [], notes: [], availableTargets: ["container-apps"],
+    dependencies: { postgres: { level: "none", sources: [] }, multiService: { explicit: false, sources: [] } } },
+  [{ role: "user", content: "Можно по-другому?" }], deploymentSettings({ budget: agreed.budget! }), agreed);
+  const input = JSON.parse(request.mock.calls[0]![1]);
+  const wireBudget = { amountRub: 500, period: { unit: "hour", count: 336 } };
+  expect(input.current.budget).toEqual(wireBudget);
+  expect(input.agreed.budget).toEqual(wireBudget);
+  expect(input.agreed).not.toHaveProperty("budgetDraft");
+  expect(input.agreed).not.toHaveProperty("expectedRps");
+  expect(input.latestUserMessage).toBe("Можно по-другому?");
+  await createLlmClient(config).proposeDeploymentIntent({ analysis: null, compose: false, files: [], notes: [], availableTargets: ["container-apps"],
+    dependencies: { postgres: { level: "none", sources: [] }, multiService: { explicit: false, sources: [] } } },
+  [{ role: "user", content: "А можно иначе?" }], deploymentSettings(), { ...agreed, budget: null, budgetDraft: { amountRub: 500, periodHours: null } });
+  expect(JSON.parse(request.mock.calls[1]![1]).agreed.budget).toEqual({ amountRub: 500, period: null });
+});
+
 it("accepts several bounded Compose hypotheses without falsely treating a valid model answer as unavailable", async () => {
   request.mockResolvedValueOnce(JSON.stringify({ ...diagnosis, hypotheses: ["Development bind mount", "Host-specific configuration", "Portable deployment needs preparation"],
     suggestedChecks: ["compose-configuration", "persistent-storage", "source-files", "startup-command"] }));

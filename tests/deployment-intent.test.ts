@@ -15,6 +15,24 @@ function proposal(changes = {}) {
     keepWarm: false, purpose: "test", expectedRps: null, database: "none", botMode: null, ...changes });
 }
 
+it("discusses alternatives during a budget question and preserves partial requirements", async () => {
+  const propose = vi.fn()
+    .mockResolvedValueOnce(proposal({ budget: null, budgetDraft: { amountRub: 500, periodHours: null } }))
+    .mockResolvedValueOnce(proposal({ target: "container-apps", budget: null,
+      answer: "Можно разместить сайт в Container Apps через веб-сервер.", explanation: "Статика через Container Apps." }))
+    .mockResolvedValueOnce(proposal({ target: null, budget, explanation: "Статика через Container Apps." }))
+    .mockResolvedValueOnce(proposal({ target: null, budget: null, answer: "S3 хранит файлы, контейнер запускает веб-сервер.", explanation: "Статика через Container Apps." }));
+  const ask = vi.fn().mockResolvedValueOnce("Не хочу S3, можно как-то иначе?")
+    .mockResolvedValueOnce("на две недели").mockResolvedValueOnce("А чем это отличается от S3?").mockResolvedValueOnce("");
+  const present = vi.fn();
+  const result = await negotiateDeployment(evidence, "до 500 рублей", deploymentSettings(), { propose, ask, present }, AbortSignal.timeout(3000));
+  expect(ask.mock.calls[0]![0]).toBe("На какой срок выделены 500 ₽?");
+  expect(ask.mock.calls[1]![0]).toBe("На какой срок выделены 500 ₽?");
+  expect(present.mock.calls[1]![0].answer).toContain("Container Apps");
+  expect(propose.mock.calls[2]![3]).toMatchObject({ target: "container-apps", budgetDraft: { amountRub: 500, periodHours: null } });
+  expect(result).toMatchObject({ target: "container-apps", settings: { staticHosting: "container", budget } });
+});
+
 it("offers a recommendation for empty input and accepts it without another budget question", async () => {
   const propose = vi.fn().mockResolvedValue(proposal());
   const ask = vi.fn().mockResolvedValue("");

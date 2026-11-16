@@ -143,7 +143,7 @@ export async function negotiateDeployment(evidence: DeploymentIntentEvidence, in
       return { proposal, settings, question, ready, messages };
     })
     .addNode("reply", async state => {
-      const message = state.question ? state.question + (state.ready ? " Enter — принять предложенный вариант." : "") : "Что изменить в предложении? Нажмите Enter, чтобы принять план.";
+      const message = state.question ? state.question + (state.ready ? " Enter — принять предложенный вариант." : "") : "Можно изменить план или спросить про другие варианты. Enter — принять план.";
       const raw = await callbacks.ask(message);
       signal.throwIfAborted();
       if (!raw.trim() && state.ready) return { accepted: true };

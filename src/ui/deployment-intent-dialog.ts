@@ -31,7 +31,7 @@ export async function discussDeployment(source: string, options: DeployCommandOp
     const inspection = await inspectDeploymentSource(source, options, signal, message => console.error(hint(`[анализ] ${message}`)));
     const ask = async (message: string) => {
       const optional = message.includes("Enter");
-      const reply = await text({ message, placeholder: optional ? "Опишите пожелания или нажмите Enter" : "Ответьте своими словами", output: process.stderr, signal,
+      const reply = await text({ message, placeholder: optional ? "Задайте вопрос, опишите изменения или нажмите Enter" : "Ответьте, задайте вопрос или предложите другой вариант", output: process.stderr, signal,
         validate: value => {
           if (!value?.trim()) return optional ? undefined : "Нужно уточнить этот параметр, чтобы продолжить.";
           try { conversationAnswer(value, 4000); } catch (error) { return error instanceof Error ? error.message : "Уточните требования."; }
@@ -56,17 +56,17 @@ export async function discussDeployment(source: string, options: DeployCommandOp
       record: journal.record,
       present: (proposal, current) => {
         const key = JSON.stringify({ ...proposal, explanation: null, question: null, answer: null });
-        if (key === lastPlan && !proposal.answer) return;
+        const planChanged = key !== lastPlan;
         lastPlan = key;
         const incompatible = intentPlacementIssue(proposal, inspection.evidence);
         console.error(`\n${incompatible ?? proposal.answer ?? proposal.explanation}`);
         const names = { s3: "S3 — статические файлы", "container-apps": "Container Apps", vm: "Виртуальная машина", "managed-kubernetes": "Managed Kubernetes" };
-        if (proposal.target) console.error(table(["Параметр", "Предложение"], [
+        if (proposal.target && planChanged) console.error(table(["Параметр", "Предложение"], [
           ["Размещение", proposal.target ? names[proposal.target] : "Уточняется"],
           ["Ваш лимит", current.budget ? `${rubles(current.budget.amountRub * 100)} на ${budgetPeriod(current.budget.periodHours)}` : proposal.budgetDraft?.amountRub ? `${rubles(proposal.budgetDraft.amountRub * 100)}, срок уточняется` : "Уточняется"],
           ...(proposal.port !== null && proposal.target !== "s3" ? [["HTTP-порт", String(proposal.port)]] : []),
         ]));
-        console.error(hint("Достаточность бюджета проверим по смете после сборки."));
+        if (planChanged) console.error(hint("Достаточность бюджета проверим по смете после сборки."));
       },
     }, signal));
     if (decision.target === "vm" && !local) await loadInfrastructureConfig();
