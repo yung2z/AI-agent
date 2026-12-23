@@ -10,10 +10,11 @@ it("limits model calls independently of prompts and isolates concurrent job budg
   }), withLlmBudget(second, async () => { reserveLlmRequest("system", "input"); await Promise.resolve(); reserveLlmRequest("system", "input"); })]);
   expect(first.requests).toBe(1); expect(second.requests).toBe(2);
 });
-it("rejects oversized model inputs before consuming a request", async () => {
+it("accounts for inputs above 32 KiB without imposing a fixed size cap", async () => {
   const budget = { maxRequests: 2, requests: 0, inputBytes: 0 };
-  await withLlmBudget(budget, async () => { expect(() => reserveLlmRequest("system", "x".repeat(32768))).toThrow(); });
-  expect(budget.requests).toBe(0);
+  await withLlmBudget(budget, async () => reserveLlmRequest("system", "x".repeat(32768)));
+  expect(budget.requests).toBe(1);
+  expect(budget.inputBytes).toBe(32774);
 });
 it("refuses a model request after the job deadline even when request count remains", async () => {
   const budget = { maxRequests: 2, requests: 0, inputBytes: 0, signal: AbortSignal.abort() };

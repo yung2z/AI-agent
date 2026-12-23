@@ -14,7 +14,12 @@ it('creates dedicated private cluster and preserves operation identity without p
  expect(await new CloudruPostgres(config,request).create(spec,job,AbortSignal.timeout(1000))).toEqual({operationId:'operation-1',clusterId:id});
  const payload=postgresPayload(id,spec,job);
  expect(payload.subnet_ids).toEqual([id]);expect(payload.initial_database).toBe('deploy_bootstrap');
+ expect(payload.storage).toEqual({pg_data_gb:20});
  expect(JSON.stringify(payload)).not.toContain('password');
+});
+it('reports a provider quota failure from the recorded operation',async()=>{
+ const request=vi.fn(async(url:string|URL|Request)=>String(url).includes('/auth/token')?response({access_token:'token'}):response({error:{code:13,message:'acquire_quota failed'}})) as typeof fetch;
+ await expect(new CloudruPostgres(config,request).operationFailure(id,AbortSignal.timeout(1000))).resolves.toContain('квоту');
 });
 it('does not create duplicate cluster or accept another project',async()=>{
  const request=vi.fn(async(url:string|URL|Request)=>String(url).includes('/auth/token')?response({access_token:'token'}):response({clusters:[cluster]})) as typeof fetch;

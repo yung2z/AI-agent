@@ -25,9 +25,9 @@ export function childEnvironment(extra: Record<string, string> = {}): NodeJS.Pro
 }
 export async function runProcess(executable: string, args: string[], options: ProcessOptions = {}): Promise<string> {
   const label = options.label ?? "Внешний процесс";
-  const signal = options.signal
-    ? AbortSignal.any([options.signal, AbortSignal.timeout(options.timeoutMs ?? 120_000)])
-    : AbortSignal.timeout(options.timeoutMs ?? 120_000);
+  const timeoutMs = options.timeoutMs ?? 120_000;
+  const timeout = AbortSignal.timeout(timeoutMs);
+  const signal = options.signal ? AbortSignal.any([options.signal, timeout]) : timeout;
   signal.throwIfAborted();
   return new Promise((resolve, reject) => {
     const child = spawn(executable, args, { cwd: options.cwd ?? tmpdir(), shell: false, windowsHide: true,
@@ -68,7 +68,10 @@ export async function runProcess(executable: string, args: string[], options: Pr
       const finish = async () => {
         if (diagnostic) await new Promise<void>((done) => { if (diagnostic.destroyed) done(); else diagnostic.end(done); });
         const timedOut = signal.aborted && !options.signal?.aborted;
-        if (failure || code !== 0 || signal.aborted) reject(failure ?? new ProcessExecutionError(`${label}: ${timedOut ? "превышено время выполнения" : signal.aborted ? "процесс отменён" : `код завершения ${code}`} .`, timedOut, code));
+        if (failure || code !== 0 || signal.aborted) {
+          const reason = timedOut ? `превышено время выполнения (${Math.ceil(timeoutMs / 1000)} с)` : signal.aborted ? "процесс отменён" : `код завершения ${code}`;
+          reject(failure ?? new ProcessExecutionError(`${label}: ${reason}.`, timedOut, code));
+        }
         else resolve(Buffer.concat(chunks).toString("utf8").trim());
       };
       if (file) file.end(finish); else finish();

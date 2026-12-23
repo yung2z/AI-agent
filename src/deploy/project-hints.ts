@@ -10,6 +10,7 @@ export type Stack = string;
 export interface StackProject {
   stack: Stack; detectedFrameworks: string[]; databaseHints: string[]; availableScripts: string[];
   testCommand?: string; testSetupCommand?: string; entrypoint?: string; runtimeCommandCandidate?: string;
+  usesPlainViteBuild?: boolean;
 }
 async function text(root: string, name: string): Promise<string | undefined> {
   try {
@@ -60,6 +61,7 @@ async function inspectMetadata(root: string, analysis: Pick<ProjectAnalysis, "pr
     return { stack, detectedFrameworks: ["express", "fastify", "koa", "@nestjs/core", "next", "react", "vite", "vue", "@angular/core", "astro", "svelte", "sveltekit"].filter((name) => Object.hasOwn(deps, name)),
       databaseHints: ["pg", "postgres", "@prisma/client", "prisma", "sequelize", "typeorm", "knex", "mysql", "mysql2", "mongodb", "mongoose", "redis", "ioredis", "sqlite3", "better-sqlite3"].filter((name) => Object.hasOwn(deps, name)),
       availableScripts: ["build", "start", "migrate"].filter((name) => Object.hasOwn(manifest.scripts, name)),
+      ...(manifest.scripts.build?.trim() === "vite build" && Object.hasOwn(deps, "vite") ? { usesPlainViteBuild: true } : {}),
       ...(testCommand ? { testCommand } : {}), ...(testSetupCommand ? { testSetupCommand } : {}),
       ...(entrypoint ? { entrypoint } : {}), ...(runtimeCommandCandidate ? { runtimeCommandCandidate } : {}) };
   }

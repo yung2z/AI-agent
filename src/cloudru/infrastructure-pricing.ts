@@ -19,6 +19,7 @@ const Catalog = z.strictObject({ source: z.enum(Object.values(INFRASTRUCTURE_PRI
 export type InfrastructureTariff = z.infer<typeof Catalog>;
 function plain(value: string) { return value.replace(/<[^>]*>/g, " ").replace(/&nbsp;|&#160;|\u00a0/g, " ").replace(/\s+/g, " ").trim(); }
 function nano(value: string) {
+  value = value.replace(".", ",");
   if (!/^\d+(?:,\d{1,9})?$/.test(value)) throw new Error("Недопустимая цена инфраструктуры.");
   const [whole, fraction = ""] = value.split(",");
   return BigInt(whole!) * 1_000_000_000n + BigInt(fraction.padEnd(9, "0"));
@@ -39,13 +40,20 @@ export function parseInfrastructureTariff(html: string, source: Source, checkedA
     for (const object of data.matchAll(/\{"0":"[^{}]*?"id":"\d+"\}/g)) {
       try {
         const row = JSON.parse(object[0]) as Record<string, unknown>;
-        if (Array.from({ length: 7 }, (_, i) => row[String(i)]).every(v => typeof v === "string"))
-          rows.push(Array.from({ length: 7 }, (_, i) => plain(row[String(i)] as string)));
+        const cells = Object.keys(row).filter(key => /^\d+$/.test(key)).map(key => row[key]);
+        if (cells.every(v => typeof v === "string")) rows.push(cells.map(plain));
       } catch { /* Unrelated serialized data is not a tariff row. */ }
     }
   }
   const rates = new Map<string, z.infer<typeof Rate>>();
-  for (const row of rows) {
+  for (let row of rows) {
+    // Compact tables combine the unit and billing period and omit the row number.
+    if (row.length === 5 && content.includes("Единица / Период тарификации")) {
+      const parts = row[1]!.split(/\s+\/\s+/);
+      if (parts.length !== 2) continue;
+      const name = row[0]!.replace(/^Объектное хранилище Стандартное операции GET от 1000 тыс\. шт$/, "Объектное хранилище Стандартное операции GET от 1 млн. шт");
+      row = ["1.", name, ...parts, ...row.slice(2)];
+    }
     if (row.length !== 7 || !/^\d+\.$/.test(row[0]!)) continue;
     const gross = nano(row[4]!), net = nano(row[5]!), vat = nano(row[6]!);
     if (gross !== net + vat) throw new Error("Не сходятся цена и НДС инфраструктуры.");
@@ -53,6 +61,7 @@ export function parseInfrastructureTariff(html: string, source: Source, checkedA
     if (rates.has(rate.name) && JSON.stringify(rates.get(rate.name)) !== JSON.stringify(rate)) throw new Error("Неоднозначный тариф инфраструктуры.");
     rates.set(rate.name, rate);
   }
+  if (!rates.size) throw new Error("Не удалось прочитать ставки Cloud.ru. Публикация остановлена до проверки тарифа.");
   return Catalog.parse({ source, version, effectiveAt: `${date[3]}-${String(month).padStart(2,"0")}-${date[1]!.padStart(2,"0")}`,
     checkedAt, sourceHash: createHash("sha256").update(html).digest("hex"), rates: [...rates.values()] });
 }

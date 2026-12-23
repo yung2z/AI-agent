@@ -45,17 +45,6 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       const route = value?.trim() || settings.healthPath;
       return /^\/[a-zA-Z0-9/_-]*$/.test(route) && !route.startsWith("//") ? undefined : "Например / или /health.";
     } }));
-  if (settings.kind !== "frontend" && !settings.startCommand && analysis.runtimeCommandCandidate) {
-    console.error(hint("Проект повторяет сборку при старте. Можно настроить запуск уже собранного сервера, сохранив исходники."));
-    if (answer(await confirm({ ...common, message: advanced ? `Запускать готовый сервер командой ${analysis.runtimeCommandCandidate}?` : "Настроить запуск готового сервера без повторной сборки?", initialValue: true }))) {
-      settings.startCommand = analysis.runtimeCommandCandidate;
-    }
-  }
-  if (settings.kind !== "frontend" && !analysis.hasStartCommand && !analysis.isStaticFrontend && !settings.startCommand) {
-    settings.startCommand = answer(await text({ ...common, message: "Railpack не нашёл запуск. Как запускать сервер?",
-      placeholder: "Команда HTTP-сервера, слушающего 0.0.0.0 и выбранный PORT",
-      validate: (value) => value?.trim() && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите команду запуска." }));
-  }
   if (advanced && analysis.testCommandDetected === false && !settings.testCommand) {
     const command = answer(await text({ ...common, message: "Команда тестов проекта (пусто — тесты не предоставлены)", placeholder: "Команда будет выполнена внутри сборочного контейнера",
       validate: (value) => !value || value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Однострочная команда до 300 символов." }));
@@ -123,9 +112,16 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
     ] }));
   else settings.profile = recommendation;
   }
-  if (experience.guided && settings.kind !== "frontend" && !analysis.hasStartCommand && !analysis.isStaticFrontend && !settings.startCommand) {
-    settings.startCommand = answer(await text({ ...common, message: "Railpack не нашёл запуск. Как запускать сервер?", placeholder: "Команда запуска из документации проекта",
-      validate: value => value?.trim() && value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите однострочную команду запуска." }));
+  if (settings.kind !== "frontend" && !settings.startCommand && analysis.runtimeCommandCandidate) {
+    console.error(hint("Проект повторяет сборку при старте. Можно настроить запуск уже собранного сервера, сохранив исходники."));
+    if (answer(await confirm({ ...common, message: advanced ? `Запускать готовый сервер командой ${analysis.runtimeCommandCandidate}?` : "Настроить запуск готового сервера без повторной сборки?", initialValue: true }))) {
+      settings.startCommand = analysis.runtimeCommandCandidate;
+    }
+  }
+  if (settings.kind !== "frontend" && !analysis.hasStartCommand && !analysis.isStaticFrontend && !settings.startCommand) {
+    settings.startCommand = answer(await text({ ...common, message: "Railpack не нашёл запуск. Как запускать сервер?",
+      placeholder: "Команда HTTP-сервера, слушающего 0.0.0.0 и выбранный PORT",
+      validate: (value) => value?.trim() && value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите команду запуска." }));
   }
   if (analysis.databaseHints.length && !settings.database) console.error(hint(`Найдены библиотеки внешних сервисов ${analysis.databaseHints.join(", ")}. При необходимости укажите подключения в переменных приложения.`));
   for (const variable of analysis.environmentVariables ?? []) {

@@ -11,7 +11,7 @@ export function reserveLlmRequest(system: string, input: string): void {
   const budget = budgets.getStore(); if (!budget) return;
   budget.signal?.throwIfAborted();
   const bytes = Buffer.byteLength(system) + Buffer.byteLength(input);
-  if (bytes > 32_768 || budget.requests >= budget.maxRequests) throw new SafeModelError("Исчерпан лимит обращений к модели или размера запроса для задания.");
+  if (budget.requests >= budget.maxRequests) throw new SafeModelError("Исчерпан лимит обращений к модели для задания.");
   budget.requests++; budget.inputBytes += bytes;
 }
 export function llmRequestSignal(): AbortSignal | undefined { return budgets.getStore()?.signal; }
@@ -27,7 +27,8 @@ export async function authorizeLlmRequest(config: LlmConfig, system: string, inp
   const reserve = chargeKopecks(rate.inputNanoRublesPerMillion, inputBound, 1_000_000n)
     + chargeKopecks(rate.outputNanoRublesPerMillion, 2000n, 1_000_000n);
   const total = (budget.reservedKopecks ?? 0) + reserve;
-  if (total > (budget.maxKopecks ?? 1000)) throw new SafeModelError("Исчерпан денежный лимит LLM для задания. Запрос не отправлен.");
+  if (total > Number.MAX_SAFE_INTEGER) throw new SafeModelError("Расчёт стоимости запросов к модели превысил безопасный предел.");
+  if (budget.maxKopecks !== undefined && total > budget.maxKopecks) throw new SafeModelError("Исчерпан денежный лимит LLM для задания. Запрос не отправлен.");
   budget.reservedKopecks = total;
   budget.signal?.throwIfAborted();
   budget.authorizedRequests = (budget.authorizedRequests ?? 0) + 1;

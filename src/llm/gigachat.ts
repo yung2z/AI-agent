@@ -7,6 +7,7 @@ import type { GigaChatConfig } from "../config.js";
 import { SafeModelError } from "../domain/errors.js";
 import { MAX_API_RESPONSE_BYTES } from "../security/boundaries.js";
 import { llmRequestSignal } from "./budget.js";
+import { recordModelUsage } from "./usage.js";
 
 const TokenSchema = z.object({ access_token: z.string().min(1), expires_at: z.number().positive() });
 const CompletionSchema = z.object({
@@ -99,6 +100,7 @@ export function createGigaChatRequester(config: GigaChatConfig) {
         token = undefined;
         response = await complete();
       }
+      recordModelUsage(response);
       const choice = CompletionSchema.parse(response).choices[0]!;
       if (choice.finish_reason === "length") {
         throw new SafeModelError("GigaChat: ответ обрезан по лимиту токенов.");

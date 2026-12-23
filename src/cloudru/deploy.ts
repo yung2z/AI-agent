@@ -40,6 +40,7 @@ export class CloudruPublisher implements CloudPublisher {
   constructor(private readonly config: CloudruConfig) {}
 
   private async json(url: string, options: RequestInit, signal: AbortSignal, allow404 = false): Promise<unknown> {
+    const operation = `${options.method} ${new URL(url).hostname}${new URL(url).pathname}`;
     try {
       const response = await fetch(url, { ...options, signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]), redirect: "error" });
       if (allow404 && response.status === 404) { await response.body?.cancel(); return null; }
@@ -55,8 +56,11 @@ export class CloudruPublisher implements CloudPublisher {
       const body = await readLimitedBody(response);
       return body.trim() ? JSON.parse(body) as unknown : null;
     } catch (error) {
+      signal.throwIfAborted();
       if (error instanceof Error && error.message.startsWith("Cloud.ru: HTTP")) throw error;
-      throw new Error("Cloud.ru: ошибка соединения, отмена или недопустимый ответ API.");
+      if (error instanceof SyntaxError) throw new Error(`Cloud.ru: некорректный JSON в ответе на ${operation}.`);
+      if (error instanceof Error && error.message === "API response too large") throw new Error(`Cloud.ru: слишком большой ответ на ${operation}.`);
+      throw new Error(`Cloud.ru: ошибка соединения при ${operation}. Проверьте доступность API.`);
     }
   }
   private async api(method: string, path: string, signal: AbortSignal, body?: unknown, allow404 = false): Promise<unknown> {
@@ -71,9 +75,15 @@ export class CloudruPublisher implements CloudPublisher {
     }
     const url = new URL(path, "https://containers.api.cloud.ru");
     url.searchParams.set("projectId", this.config.projectId);
-    return this.json(url.toString(), { method, headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
+    const request = { method, headers: { Authorization: `Bearer ${this.token}`, "Content-Type": "application/json" },
       ...(body ? { body: JSON.stringify(body) } : {}),
-    }, signal, allow404);
+    };
+    try { return await this.json(url.toString(), request, signal, allow404); }
+    catch (error) {
+      if (method !== "GET" || !(error instanceof Error) || !error.message.includes("ошибка соединения")) throw error;
+      await delay(1000, undefined, { signal });
+      return this.json(url.toString(), request, signal, allow404);
+    }
   }
   async create(name: string, image: string, jobId: string, signal: AbortSignal, settings?: DeploymentSettings): Promise<void> {
     const existing = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
@@ -83,7 +93,7 @@ export class CloudruPublisher implements CloudPublisher {
       try { await this.api("POST", "/v2/containers/", signal, payload); return; }
       catch (error) {
         signal.throwIfAborted();
-        if (!(error instanceof Error) || !/HTTP (429|50[0234])\.|ошибка соединения/.test(error.message)) throw error;
+        if (!(error instanceof Error) || !/HTTP (429|50[0234])\.|ошибка соединения|некорректный JSON|слишком большой ответ/.test(error.message)) throw error;
         const found = await this.api("GET", `/v1/containers/${encodeURIComponent(name)}`, signal, undefined, true);
         if (found) {
           const owned = AppSchema.parse(found);

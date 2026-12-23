@@ -66,6 +66,14 @@ export class CloudruPostgres {
     if (operation.data.error?.code) throw new Error("Cloud.ru сообщил об ошибке создания PostgreSQL. Требуется сверка состояния.");
     return { operationId: operation.data.id, clusterId: operation.data.resource_id };
   }
+  async operationFailure(operationId: string, signal: AbortSignal): Promise<string> {
+    const id = z.uuid().parse(operationId);
+    const operation = z.object({error:z.object({code:z.number().int(), message:z.string().optional()}).optional()})
+      .parse(await this.api.call("GET", `/v1/operations/${id}`, signal));
+    if (operation.error?.message === "acquire_quota failed")
+      return "Cloud.ru не смог выделить квоту. Проверьте квоты Managed PostgreSQL в проекте или передайте номер операции поддержке.";
+    return operation.error ? `Cloud.ru сообщил код ${operation.error.code}. Укажите номер операции при обращении в поддержку.` : "";
+  }
   async createUser(clusterId: string, jobId: string, name: string, password: string, signal: AbortSignal): Promise<void> {
     if (!/^[a-z][a-z0-9_]{0,62}$/.test(name) || password.length < 16 || password.length > 128 || /[\r\n\x00]/.test(password)) throw new Error("Недопустимые параметры пользователя БД.");
     const cluster = await this.getOwned(clusterId, jobId, signal);

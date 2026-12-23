@@ -7,6 +7,16 @@ const hidden = (value = row) => `<script>self.__next_f.push([1,${JSON.stringify(
 const visible = (value = row) => `<div role="row">${Array.from({ length: 7 }, (_, i) => `<div role="cell">${value[String(i) as keyof typeof row]}</div>`).join('')}</div>`;
 const now = () => new Date().toISOString();
 describe('infrastructure pricing', () => {
+  it('reads compact S3 prices only with the combined unit header and valid VAT', () => {
+    const compact = header + ' Единица / Период тарификации';
+    const markup = '<div role="row">' + ['S3', 'ГБ / месяц', '1,1346', '0,93', '0,2046']
+      .map(value => `<div role="cell">${value}</div>`).join('') + '</div>';
+    expect(parseInfrastructureTariff(compact + markup, sources.objectStorage, now()).rates)
+      .toEqual([{ name: 'S3', unit: 'ГБ', period: 'месяц', nanoRubles: '1134600000' }]);
+    expect(() => parseInfrastructureTariff(header + markup, sources.objectStorage, now())).toThrow(/ставки/);
+    expect(() => parseInfrastructureTariff(compact + markup.replace('0,93', '0,92'), sources.objectStorage, now())).toThrow(/НДС/);
+    expect(parseInfrastructureTariff(compact + markup.replaceAll(',', '.'), sources.kubernetes, now()).rates[0]?.nanoRubles).toBe('1134600000');
+  });
   it('reads paginated serialized rows without executing scripts; rounds cost upward', () => {
     const catalog = parseInfrastructureTariff(header + hidden(), sources.compute, now());
     expect(catalog.rates).toHaveLength(1);

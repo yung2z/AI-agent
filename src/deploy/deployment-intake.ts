@@ -34,6 +34,7 @@ export async function collectDeploymentRequest(initial: string, ask: (message: s
 }
 
 export function interactiveAction(value: string): "projects" | "update" | "deploy" {
+  if (/(?:план|варианты)\s+(?:деплоя|размещения|публикации|развёртывания)/iu.test(value) && parseDeploymentRequest(value).source) return "deploy";
   if (/^(?:проекты|приложения|список|мои проекты|что запущено|deployments|projects)$/i.test(value.trim()) ||
     /(?:покажи|показать|список|удали|удалить|удаление|состояние|информация).*(?:проект|приложен|депло|https?:\/\/)|(?:какие|что).*(?:запущен|работают|крутятся)/i.test(value)) return "projects";
   return maintenanceReference(value) ? "update" : "deploy";

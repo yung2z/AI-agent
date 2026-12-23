@@ -5,7 +5,7 @@ import { acquireDeployLock, loadJobs, saveJob } from './jobs.js';
 import { loadCloudruConfig } from '../cloudru/config.js';
 import { deploymentSettings, DeploymentSettingsSchema } from './settings.js';
 import { deployManagedApplication, type ManagedReview } from './managed-deployment.js';
-import { publishDockerImage } from './orchestrator.js';
+import { publishDockerImage } from '../cloudru/registry.js';
 import { redactDiagnosticLog } from './diagnostics.js';
 import { trackProgress } from '../sandbox/progress.js';
 

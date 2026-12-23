@@ -69,7 +69,7 @@ export async function diagnoseInteractively(evidence: DiagnosticEvidence, settin
   }
   const resourceReviewAllowed = evidence.stage === "health";
   const action = answer(await select({ ...common, message: "Следующее действие (предложение модели не выполняется без вашего выбора)",
-    initialValue: candidate ? "use-runtime-command" : ["ask-start-command", ...(resourceReviewAllowed ? ["review-resources"] : []), "review-runtime", "review-static-output"].includes(diagnosis.nextAction) ? diagnosis.nextAction : "stop",
+    initialValue: candidate ? "use-runtime-command" : ["ask-start-command", ...(diagnosis.environmentNames.length ? ["ask-runtime-env"] : []), ...(resourceReviewAllowed ? ["review-resources"] : []), "review-runtime", "review-static-output"].includes(diagnosis.nextAction) ? diagnosis.nextAction : "stop",
     options: [{ value: "stop", label: "Остановиться и исправить проект" }, { value: "retry", label: "Повторить сборку и проверку" },
       ...(candidate ? [{ value: "use-runtime-command", label: `Запускать готовый сервер: ${candidate}` }] : []),
       { value: "ask-start-command", label: "Указать другую команду запуска" }, { value: "change-port", label: "Указать порт HTTP-сервера" },

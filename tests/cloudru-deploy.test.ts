@@ -34,6 +34,15 @@ it("creates a new fixed-resource service using IAM token, not the key secret", a
   expect(options.redirect).toBe("error");
 });
 
+it("retries a lost lookup before issuing a single create", async () => {
+  const mock = vi.fn().mockResolvedValueOnce(json({ access_token: "token" }))
+    .mockRejectedValueOnce(new TypeError("fetch failed")).mockResolvedValueOnce(json({}, 404))
+    .mockResolvedValueOnce(json({ resourceId: "service-id" }));
+  vi.stubGlobal("fetch", mock);
+  await new CloudruPublisher(config).create(name, image, job, AbortSignal.timeout(5000));
+  expect(mock.mock.calls.map(([, options]) => options.method)).toEqual(["POST", "GET", "GET", "POST"]);
+});
+
 it("does not overwrite an existing service", async () => {
   const mock = vi.fn().mockResolvedValueOnce(json({ access_token: "token" })).mockResolvedValueOnce(json(app));
   vi.stubGlobal("fetch", mock);

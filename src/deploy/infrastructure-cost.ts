@@ -34,12 +34,12 @@ export function estimateInfrastructure(input:InfrastructureConfig, computeInput:
     if(!config.postgres||!postgresInput)throw new Error('Не задана конфигурация или тариф PostgreSQL.');
     const pg=config.postgres,tariff=assertInfrastructureTariff(postgresInput);catalogs.push(tariff);
     if(tariff.source!==INFRASTRUCTURE_PRICE_SOURCES.postgres||pg.subnetId!==config.vm.subnetId)throw new Error('БД и приложение должны находиться в утверждённой подсети.');
-    // WAL is separately sized by some specifications. Refuse unknown storage, never count it as zero.
-    if(pg.walGiB===undefined)throw new Error('Для полной сметы укажите размер WAL PostgreSQL.');
+    if (pg.productType === 'standard' && pg.walGiB !== undefined)
+      throw new Error('Тариф Стандарт использует общий диск PostgreSQL. Уберите отдельный walGiB из конфигурации владельца и повторите расчёт.');
     const kind=pg.productType==='standard'?'Стандарт':'Бизнес';
     lines.push({name:'PostgreSQL CPU',kopecks:infrastructureLineCost(tariff,`Вычислительные ресурсы Evolution Managed PostgreSQL тип ${kind} 1 vCPU`,'шт.',pg.cpu*pg.instances,hours)},
       {name:'PostgreSQL RAM',kopecks:infrastructureLineCost(tariff,`Вычислительные ресурсы Evolution Managed PostgreSQL тип ${kind} 1 ГБ RAM`,'шт.',pg.memoryGiB*pg.instances,hours)},
-      {name:'PostgreSQL SSD',kopecks:infrastructureLineCost(tariff,'Хранилище на сетевых SSD дисках Evolution Managed PostgreSQL','ГБ',(pg.dataGiB+pg.walGiB)*pg.instances,hours)});
+      {name:'PostgreSQL SSD',kopecks:infrastructureLineCost(tariff,'Хранилище на сетевых SSD дисках Evolution Managed PostgreSQL','ГБ',(pg.dataGiB+(pg.walGiB??0))*pg.instances,hours)});
   }
   const totalKopecks=lines.reduce((sum,line)=>sum+line.kopecks,0);
   if(!Number.isSafeInteger(totalKopecks))throw new Error('Сумма инфраструктуры слишком велика.');

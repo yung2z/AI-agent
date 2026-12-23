@@ -16,10 +16,33 @@ export function isPreProjectFrontendCrash(log: string): boolean {
     && !/^#(?:[3-9]|\d{2,})\s/m.test(log);
 }
 
-export function finalizeRailpackPlan(plan: unknown, testCommand: false | string, port = 8080, testSetupCommand?: string) {
+export function finalizeRailpackPlan(plan: unknown, testCommand: false | string, port = 8080, testSetupCommand?: string, viteAtSiteRoot = false) {
   const parsed = z.object({ steps: z.array(z.object({ name: z.string(), commands: z.array(z.record(z.string(), z.unknown())).optional() }).passthrough()).max(40), deploy: z.object({}).passthrough() }).passthrough().parse(plan);
   parsed.deploy.variables = { ...z.record(z.string(), z.string()).parse(parsed.deploy.variables ?? {}),
     PORT: String(z.number().int().min(1025).max(65535).parse(port)) };
+  const base = z.object({ image: z.string().optional(), step: z.string().optional() }).passthrough().safeParse(parsed.deploy.base);
+  if (base.success) {
+    const parent = parsed.steps.find(step => step.name === base.data.step);
+    const inputs = z.array(z.object({ image: z.string().optional() }).passthrough()).safeParse(parent?.inputs);
+    const image = base.data.image ?? (inputs.success ? inputs.data[0]?.image : undefined);
+    if (image?.startsWith("ghcr.io/railwayapp/railpack-runtime:")) {
+      const name = "agent-runtime-user";
+      if (parsed.steps.some(step => step.name === name)) throw new Error("Имя этапа agent-runtime-user зарезервировано исполнителем.");
+      parsed.steps.push({ name, inputs: [base.data], commands: [{
+        cmd: "sh -ec '(getent group 1000 >/dev/null || groupadd -g 1000 app-runtime) && (getent passwd 1000 >/dev/null || useradd -M -u 1000 -g 1000 -d /tmp -s /usr/sbin/nologin app-runtime)'",
+        customName: "register runtime UID 1000",
+      }] });
+      parsed.deploy.base = { step: name };
+    }
+  }
+  if (viteAtSiteRoot) {
+    // Keep Railpack's package manager and lifecycle hooks, overriding Vite's old hosting URL.
+    for (const command of parsed.steps.find(step => step.name === "build")?.commands ?? []) {
+      if (typeof command.cmd === "string" && /^(?:npm|pnpm|yarn|bun) run build$/.test(command.cmd)) {
+        command.cmd += command.cmd.startsWith("npm ") ? " -- --base=/" : " --base=/";
+      }
+    }
+  }
   if (testCommand) {
     let build = parsed.steps.find((step) => step.name === "build");
     if (!build) {
@@ -103,7 +126,8 @@ export class RailpackRunner extends LocalDockerRunner {
     await trackProgress("Railpack готовит план сборки и запуска", () => this.docker(args, { signal, timeoutMs: 120_000, label: "Railpack: подготовка плана" }), this.progress);
     const plan = JSON.parse(await this.docker(["exec", worker, "cat", "/work/railpack-plan.json"], { signal }));
     // A project cannot provide its own frontend, imports or host entitlements. Only the trusted CLI produces the plan.
-    const finalPlan = finalizeRailpackPlan(plan, this.settings.testCommand ?? project.testCommand ?? false, this.settings.port, project.testSetupCommand);
+    const viteAtSiteRoot = frontend && this.settings.staticHosting === "s3" && project.usesPlainViteBuild;
+    const finalPlan = finalizeRailpackPlan(plan, this.settings.testCommand ?? project.testCommand ?? false, this.settings.port, project.testSetupCommand, viteAtSiteRoot);
     const progressMessages = railpackProgressMessages(finalPlan);
     const planFile = path.join(job.directory, "railpack-plan.json");
     await writeFile(planFile, JSON.stringify(finalPlan), { mode: 0o600 });

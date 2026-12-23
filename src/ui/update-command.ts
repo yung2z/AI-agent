@@ -5,6 +5,7 @@ import { updateComposeApplication } from "../deploy/compose-update.js";
 import { composeCallbacks } from "./compose-dialog.js";
 import { confirm, isCancel } from "@clack/prompts";
 import { resolveDeploymentBudget } from "./conversation.js";
+import { cloudFunds } from "./cloud-funds.js";
 
 export async function runUpdateCommand(reference: string, options: DeployCommandOptions = {}): Promise<void> {
   const previous = await resolveDeployment(reference);
@@ -12,8 +13,10 @@ export async function runUpdateCommand(reference: string, options: DeployCommand
   if (compose) {
     const interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
     const spending = await resolveDeploymentBudget({ ...options, buildOnly: true }, interactive, previous.job.budget);
+    const checkFunds = compose.target === "managed-kubernetes"
+      ? await cloudFunds(options.availableRub) : undefined;
     const result = await updateComposeApplication(previous, compose, {
-      ...composeCallbacks({ ...options, buildOnly: true }, interactive, true),
+      ...composeCallbacks({ ...options, buildOnly: true }, interactive, true, checkFunds),
       ...(options.service ? { service: options.service } : {}),
       ...(options.port ? { port: Number(options.port) } : {}),
       ...(options.runtimeEnvFile ? { runtimeEnvFile: options.runtimeEnvFile } : {}),

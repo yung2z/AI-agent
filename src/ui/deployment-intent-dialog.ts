@@ -49,7 +49,7 @@ export async function discussDeployment(source: string, options: DeployCommandOp
       ...(options.appDirectory ? { appDirectory: options.appDirectory } : {}), ...(options.keepWarm ? { keepWarm: true } : {}) });
     const limits = await loadExecutionLimits();
     let lastPlan = "";
-    const decision = await withLlmBudget({ maxRequests: 20, requests: 0, inputBytes: 0, maxKopecks: limits.maxLlmRubPerJob * 100,
+    const decision = await withLlmBudget({ maxRequests: Number.MAX_SAFE_INTEGER, requests: 0, inputBytes: 0,
       signal, ...(limits.llmTariff ? { ownerTariff: limits.llmTariff } : {}) }, () => negotiateDeployment(inspection.evidence, initial, settings, {
       propose: (evidence, messages, current, agreed) => trackProgress("Агент подбирает вариант размещения", () => client.proposeDeploymentIntent(evidence, messages, current, agreed),
         ({ message, elapsedSeconds }) => { if (elapsedSeconds) console.error(hint(`${message} · ${elapsedSeconds} с`)); }), ask,

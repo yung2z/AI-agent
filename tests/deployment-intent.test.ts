@@ -60,7 +60,7 @@ it("asks for a compatible deployment when S3 is requested for a server", async (
   const ask = vi.fn().mockResolvedValueOnce("Тогда контейнер").mockResolvedValueOnce("");
   const result = await negotiateDeployment({ ...server, availableTargets: [...server.availableTargets] }, "На S3", deploymentSettings(), { propose, ask, present: vi.fn() }, AbortSignal.timeout(3000));
   expect(result.target).toBe("container-apps");
-  expect(ask.mock.calls[0]![0]).toContain("доступное размещение");
+  expect(ask.mock.calls[0]![0]).toContain("S3 раздаёт готовые файлы");
 });
 
 it("supports Compose on Kubernetes and explains the current Compose-on-VM limitation", () => {
@@ -97,6 +97,14 @@ it("computes seventeen days locally instead of trusting model duration arithmeti
   expect(normalizeIntentProposal({ ...wire, budget: { amountRub: 2000, period: { unit: "day", count: 17 } } }).budget)
     .toEqual({ amountRub: 2000, periodHours: 408 });
   expect(normalizeIntentProposal({ ...wire, budget: { amountRub: 500, period: { unit: "week", count: 2 } } }).budget?.periodHours).toBe(336);
+});
+
+it("preserves a budget and a technical answer without displaying an invented tariff", () => {
+  const { budgetDraft, expectedRps, ...wire } = proposal();
+  const result = normalizeIntentProposal({ ...wire, budget: { amountRub: 100, period: { unit: "day", count: 1 } },
+    answer: "Containers can scale to zero. Keeping one running typically costs more than 100 RUB/day. Your limit remains 100 RUB." });
+  expect(result.answer).toBe("Containers can scale to zero. The deployment estimate will show the cost after the build. Your limit remains 100 RUB.");
+  expect(result.budget).toEqual({ amountRub: 100, periodHours: 24 });
 });
 
 it("accepts a complete recommendation with Enter even if the model asks for confirmation", async () => {

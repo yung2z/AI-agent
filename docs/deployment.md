@@ -342,7 +342,7 @@ PostgreSQL. Приложение запускается на VM в указан�
 и групп безопасности. Также указываются `diskGiB`, `cpu`, `memoryGiB`,
 `cpuGuarantee` (`10`, `30`, `100`), `maxMonthlyRub` и `egressReserveMiB`.
 Для создания БД нужен блок `postgres` с `subnetId`, `specificationId`, `version`,
-`dataGiB`, `walGiB`, `instances`, `database`, `cpu`, `memoryGiB`, `productType`
+`dataGiB`, опциональный `walGiB` для отдельного диска на тарифе Бизнес, `instances`, `database`, `cpu`, `memoryGiB`, `productType`
 (`standard` или `business`). Агент сверяет характеристики с API и действующими
 тарифами. Группы безопасности должны разрешать входящие TCP 80 и 443 для сайта
 и доступ оператора по SSH. Подключение VM к PostgreSQL использует приватную сеть.

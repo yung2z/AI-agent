@@ -31,6 +31,25 @@ it("snapshots Python without npm files and discovers runtime variables, excludin
   await expect(stat(path.join(prepared.directory, "__pycache__"))).rejects.toThrow();
 });
 
+it("builds a standalone Vite site for the S3 domain root with Railpack's selected manager", async () => {
+  const root = await fixture({ "package.json": JSON.stringify({ scripts: { build: "vite build" }, devDependencies: { vite: "5" } }) });
+  const hints = await inspectStack(root, { providers: ["node"], packageManager: null });
+  expect(hints.usesPlainViteBuild).toBe(true);
+  const plan = { steps: [{ name: "build", commands: [{ cmd: "yarn run build" }] }], deploy: {} };
+  expect(finalizeRailpackPlan(plan, false, 8080, undefined, hints.usesPlainViteBuild).steps[0]?.commands?.[0]?.cmd).toBe("yarn run build --base=/");
+  expect(finalizeRailpackPlan(plan, false).steps[0]?.commands?.[0]?.cmd).toBe("yarn run build");
+});
+
+it("registers the non-root cloud UID on the Railpack runtime while retaining its existing base", () => {
+  const runtime = { image: "ghcr.io/railwayapp/railpack-runtime:test" };
+  const plan = { deploy: { base: { step: "packages" } }, steps: [{ name: "packages", inputs: [runtime] }] };
+  const result = finalizeRailpackPlan(plan, false);
+  expect(result.deploy.base).toEqual({ step: "agent-runtime-user" });
+  expect(result.steps.at(-1)?.inputs).toEqual([{ step: "packages" }]);
+  expect(finalizeRailpackPlan({ ...plan, deploy: { base: { image: "custom-runtime" } } }, false).deploy.base)
+    .toEqual({ image: "custom-runtime" });
+});
+
 it("selects optional test hints without rejecting other Railpack providers", async () => {
   const root = await fixture({ "go.mod": "module example.com/app\ngo 1.26", "main_test.go": "package main", "pyproject.toml": '[project]\ndependencies = ["fastapi", "pytest", "sqlalchemy"]', "test_app.py": "" });
   expect(await inspectStack(root, { providers: ["golang"], packageManager: "gomod" })).toMatchObject({ stack: "go", testCommand: "go test ./..." });

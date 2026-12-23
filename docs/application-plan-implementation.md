@@ -90,7 +90,7 @@ Copy [`../examples/cloudru-infrastructure.example.json`](../examples/cloudru-inf
 replace every example UUID and capacity with values verified in the target
 Cloud.ru project, then set `CLOUDRU_INFRASTRUCTURE_FILE` to the local file path.
 The managed PostgreSQL option requires the `postgres` object, including its
-database name, product type, compute/storage sizing, and WAL size. Keep this file
+database name, product type, compute/storage sizing, and optional dedicated WAL storage (Business only). Keep this file
 owner-controlled; do not derive it from repository contents or model output.
 
 ## Verification boundary

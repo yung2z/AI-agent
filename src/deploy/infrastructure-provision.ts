@@ -9,14 +9,14 @@ import type { CloudruConfig } from "../cloudru/config.js";
 import { InfrastructureJournal } from "./infrastructure-state.js";
 
 type VmAttachmentInventory={vmId:string;diskIds:string[];publicIpIds:string[]};
-function transientVmRead(error:unknown):boolean {
+function transientInfraRead(error:unknown):boolean {
   const message=error instanceof Error?error.message:'';
-  return /соединение прервано или ответ недопустим/i.test(message)||/Cloud\.ru compute: HTTP (408|425|429|500|502|503|504)\./.test(message);
+  return /соединение прервано или ответ недопустим/i.test(message)||/Cloud\.ru (?:compute|postgresql): HTTP (408|425|429|500|502|503|504)\./.test(message);
 }
-async function readVm<T>(read:()=>Promise<T>,signal:AbortSignal,wait:(signal:AbortSignal)=>Promise<void>):Promise<T>{
+async function readInfrastructure<T>(read:()=>Promise<T>,signal:AbortSignal,wait:(signal:AbortSignal)=>Promise<void>):Promise<T>{
   for(let attempt=0;;attempt++){
     signal.throwIfAborted();
-    try{return await read();}catch(error){if(!transientVmRead(error)||attempt>=2)throw error;await wait(signal);}
+    try{return await read();}catch(error){if(!transientInfraRead(error)||attempt>=2)throw error;await wait(signal);}
   }
 }
 async function persistVmAttachments(directory:string,vm:VmRecord,jobId:string):Promise<void>{
@@ -53,7 +53,7 @@ export interface ProvisionRequest {
 }
 export async function provisionInfrastructure(request:ProvisionRequest, dependencies: {
   vm?:Pick<CloudruVirtualMachines,'getOwned'|'findOwned'|'create'>;
-  postgres?:Pick<CloudruPostgres,'getOwned'|'findOwned'|'create'>;
+  postgres?:Pick<CloudruPostgres,'getOwned'|'findOwned'|'create'> & Partial<Pick<CloudruPostgres,'operationFailure'>>;
   wait?:(signal:AbortSignal)=>Promise<void>;
 }={}) {
   const {signal,jobId}=request;
@@ -70,18 +70,39 @@ export async function provisionInfrastructure(request:ProvisionRequest, dependen
   if(request.postgres){
     request.onStep?.('Создаём или восстанавливаем PostgreSQL');
     const identity=await journal.ensure('postgres',{
-      find:async()=>{const found=await pg.findOwned(jobId,signal);return found?{id:found.id}:null;},
-      verify:async(id)=>{const found=await pg.getOwned(id,jobId,signal);return Boolean(found&&found.subnet_ids.length===1&&found.subnet_ids[0]===request.vm.subnetId);},
+      find:async()=>{const found=await readInfrastructure(()=>pg.findOwned(jobId,signal),signal,wait);return found?{id:found.id}:null;},
+      verify:async(id)=>{const found=await readInfrastructure(()=>pg.getOwned(id,jobId,signal),signal,wait);return Boolean(found&&found.subnet_ids.length===1&&found.subnet_ids[0]===request.vm.subnetId);},
       create:async()=>{await authorize();await request.beforeCreate?.();const result=await pg.create(request.postgres!,jobId,signal);return {id:result.clusterId,operationId:result.operationId};},
     });
     const deadline=Date.now()+20*60_000;
     let nextPostgresProgress=Date.now()+30000;
     while(Date.now()<deadline){
-      signal.throwIfAborted();const state=await pg.getOwned(identity.id,jobId,signal);
-      if(!state)throw new Error('Созданный кластер PostgreSQL не найден; ресурсы сохранены для проверки.');
+      signal.throwIfAborted();
+      let state: PostgresCluster | null;
+      try { state = await pg.getOwned(identity.id,jobId,signal); }
+      catch (error) {
+        signal.throwIfAborted();
+        if (!transientInfraRead(error)) throw error;
+        state = null;
+      }
+      if (!state) {
+        if (Date.now() >= nextPostgresProgress) {
+          request.onStep?.('Cloud.ru ещё не вернул статус PostgreSQL. Продолжаем проверять тот же кластер.');
+          nextPostgresProgress = Date.now() + 30000;
+        }
+        await wait(signal);
+        continue;
+      }
       if(state.subnet_ids.length!==1||state.subnet_ids[0]!==request.vm.subnetId)throw new Error('Подсеть PostgreSQL не совпадает с планом.');
       if(state.status==='READY'){postgres=state;break;}
-      if(['FAILED','ERASED','ERASING','SUSPENDED'].includes(state.status))throw new Error('Кластер PostgreSQL не готов к запуску приложения; данные сохранены.');
+      if (['FAILED','ERASED','ERASING','SUSPENDED'].includes(state.status)) {
+        let cause = '';
+        if (state.status === 'FAILED' && identity.operationId && pg.operationFailure) {
+          try { cause = await pg.operationFailure(identity.operationId,signal); }
+          catch { signal.throwIfAborted(); }
+        }
+        throw new Error(`PostgreSQL перешёл в ${state.status}. Кластер ${identity.id}.${identity.operationId ? ' Операция '+identity.operationId+'.' : ''} ${cause || 'Проверьте состояние в Cloud.ru перед продолжением.'}`);
+      }
       if(Date.now()>=nextPostgresProgress){request.onStep?.('Cloud.ru подготавливает PostgreSQL; ожидаем готовность к подключению');nextPostgresProgress=Date.now()+30000;}
       await wait(signal);
     }
@@ -90,8 +111,8 @@ export async function provisionInfrastructure(request:ProvisionRequest, dependen
   }
   request.onStep?.('Создаём или восстанавливаем VM приложения');
   const identity=await journal.ensure('vm',{
-    find:async()=>{const found=await readVm(()=>vms.findOwned(jobId,signal),signal,wait);return found?{id:found.id}:null;},
-    verify:async(id)=>{const found=await readVm(()=>vms.getOwned(id,jobId,signal),signal,wait);
+    find:async()=>{const found=await readInfrastructure(()=>vms.findOwned(jobId,signal),signal,wait);return found?{id:found.id}:null;},
+    verify:async(id)=>{const found=await readInfrastructure(()=>vms.getOwned(id,jobId,signal),signal,wait);
       if(!found)return false;
       await persistVmAttachments(request.directory,found,jobId);
       return found.availability_zone.id===request.vm.availabilityZoneId&&found.interfaces.some(i=>i.subnet?.id===request.vm.subnetId);},
@@ -105,7 +126,7 @@ export async function provisionInfrastructure(request:ProvisionRequest, dependen
   const deadline=Date.now()+15*60_000;
   let nextVmProgress=Date.now()+30000;
   while(Date.now()<deadline){
-    signal.throwIfAborted();const state=await readVm(()=>vms.getOwned(identity.id,jobId,signal),signal,wait);
+    signal.throwIfAborted();const state=await readInfrastructure(()=>vms.getOwned(identity.id,jobId,signal),signal,wait);
     if(!state)throw new Error('Созданная VM не найдена; повторное создание запрещено.');
     await persistVmAttachments(request.directory,state,jobId);
     if(state.availability_zone.id!==request.vm.availabilityZoneId||state.interfaces.length!==1||state.interfaces[0]?.subnet?.id!==request.vm.subnetId)throw new Error('Сеть VM не соответствует плану.');

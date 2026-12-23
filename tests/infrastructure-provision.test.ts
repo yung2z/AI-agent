@@ -10,7 +10,8 @@ it('provisions DB before VM, resumes the same resources, and rechecks approval b
  const cluster={id,name:`agent-${job}`,description:`deploy-agent-job:${job}`,project_id:id,status:'READY',subnet_ids:[id]};
  const vm={id,name:`agent-${job}`,description:`deploy-agent-job:${job}`,project:{id},availability_zone:{id},state:'running',disks:[{id:job,name:`agent-${job}-boot`,primary:true}],
   interfaces:[{id,type:'regular',state:'created',ip_address:'10.0.0.2',subnet:{id},floating_ip:{id:ip,ip_address:'203.0.113.8',state:'in_use'}}]};
- const pgClient={findOwned:async()=>hasPg?cluster:null,getOwned:async()=>hasPg?cluster:null,
+ const pgClient={findOwned:async()=>hasPg?cluster:null,getOwned:vi.fn(async()=>hasPg?cluster:null)
+   .mockRejectedValueOnce(new Error('Cloud.ru postgresql: HTTP 503.')).mockResolvedValueOnce(null),
   create:vi.fn(async()=>{order.push('postgres');hasPg=true;return {clusterId:id,operationId:'operation'};})};
  const vmClient={findOwned:async()=>hasVm?vm:null,getOwned:async()=>hasVm?vm:null,
   create:vi.fn(async()=>{order.push('vm');hasVm=true;return vm;})};
@@ -19,7 +20,7 @@ it('provisions DB before VM, resumes the same resources, and rechecks approval b
   vm:{availabilityZoneId:id,subnetId:id,flavorId:id,imageId:id,diskTypeId:id,diskGiB:20,securityGroupIds:[id],sshPublicKey:'ssh-ed25519 AAAA',cloudInit:'#cloud-config\n'},
   postgres:{subnetId:id,specificationId:id,version:'17',dataGiB:20,instances:1,database:'app'},authorize,signal:AbortSignal.timeout(5000)};
  try {
-  const result=await provisionInfrastructure(request,{vm:vmClient,postgres:pgClient});
+  const result=await provisionInfrastructure(request,{vm:vmClient,postgres:pgClient,wait:async()=>{}});
   expect(order).toEqual(['postgres','vm']);expect(authorize).toHaveBeenCalledTimes(3);
   expect(result.journal.snapshot().resources.every(r=>r.status==='ready')).toBe(true);
   await provisionInfrastructure(request,{vm:vmClient,postgres:pgClient});

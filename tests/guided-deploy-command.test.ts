@@ -21,6 +21,26 @@ function terminal() {
   vi.spyOn(console, "error").mockImplementation(() => {});
 }
 
+it("stops a zero balance before the cloud build, even with --yes", async () => {
+  await expect(runDeploymentCommand("https://github.com/owner/app", {
+    target: "cloudru", yes: true, availableRub: "0", budget: "100",
+  })).rejects.toThrow("Доступно 0");
+  expect(mocks.deploy).not.toHaveBeenCalled();
+});
+
+it("includes S3 upload in the funds check before unattended approval", async () => {
+  const output = vi.spyOn(console, "error").mockImplementation(() => {});
+  mocks.deploy.mockImplementationOnce(async (_, callbacks) => {
+    const approved = await callbacks.approveStatic({ estimate: { monthly: [], periodHours: 24, periodKopecks: 100, uploadKopecks: 1, assumptions: [] } });
+    expect(approved).toBe(true);
+    return { mode: "build", jobId: "fixture" };
+  });
+  await expect(runDeploymentCommand("https://github.com/owner/app", {
+    target: "cloudru", yes: true, availableRub: "1,00", budget: "100",
+  })).resolves.toBeUndefined();
+  expect(output).toHaveBeenCalledWith(expect.stringContaining("не хватает 0,01"));
+});
+
 it("uses the conversation on the normal interactive entry point and forwards VM preferences", async () => {
   terminal();
   mocks.discuss.mockResolvedValue({ guided: true, target: "vm", expectedSnapshotHash: "snapshot", intentSummary: "VM без базы",
@@ -45,7 +65,7 @@ it("passes the agreed Kubernetes budget and port through the same CLI entry poin
 it("keeps unattended deployments free of interactive conversation", async () => {
   terminal();
   mocks.deploy.mockResolvedValue({ mode: "build", jobId: "fixture" });
-  await runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true,
+  await runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, availableRub: "1000",
     savedSettings: deploymentSettings({ budget: { amountRub: 1000, periodHours: 744 } }) });
   expect(mocks.discuss).not.toHaveBeenCalled();
   expect(mocks.deploy).toHaveBeenCalledOnce();

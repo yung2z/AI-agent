@@ -2,6 +2,8 @@ import { z } from "zod";
 import type { CloudruConfig } from "./config.js";
 import { readLimitedBody } from "../security/boundaries.js";
 
+class CloudHttpError extends Error {}
+
 /** Fixed provider endpoints; response bodies and request credentials never enter errors. */
 export class InfrastructureApi {
   private token = "";
@@ -11,11 +13,17 @@ export class InfrastructureApi {
     try {
       const response = await this.request(url, { ...options, redirect: "error", signal: AbortSignal.any([signal, AbortSignal.timeout(30_000)]) });
       if (missing && response.status === 404) { await response.body?.cancel(); return null; }
-      if (!response.ok) { await response.body?.cancel(); throw new Error(`Cloud.ru ${this.service}: HTTP ${response.status}.`); }
+      if (!response.ok) {
+        await response.body?.cancel();
+        const hint = response.status === 401 ? " Проверьте локальные учётные данные сервисного аккаунта Cloud.ru."
+          : response.status === 403 ? " Проверьте роли сервисного аккаунта в выбранном проекте Cloud.ru." : "";
+        throw new CloudHttpError(`Cloud.ru ${this.service}: HTTP ${response.status}.${hint}`);
+      }
       if (response.status === 204) return null;
       return JSON.parse(await readLimitedBody(response));
     } catch (error) {
-      if (error instanceof Error && /^Cloud\.ru (compute|postgresql|mk8s): HTTP \d+\.$/.test(error.message)) throw error;
+      signal.throwIfAborted();
+      if (error instanceof CloudHttpError) throw error;
       throw new Error(`Cloud.ru ${this.service}: соединение прервано или ответ недопустим. Проверьте состояние перед повтором создания.`);
     }
   }

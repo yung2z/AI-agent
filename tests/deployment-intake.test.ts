@@ -26,4 +26,5 @@ it("can cancel missing-source clarification and routes management separately", a
   expect(interactiveAction("покажи мои приложения")).toBe("projects");
   expect(interactiveAction("обнови https://app.example")).toBe("update");
   expect(interactiveAction("на S3 https://github.com/a/b")).toBe("deploy");
+  expect(interactiveAction("Покажи план деплоя https://github.com/a/b")).toBe("deploy");
 });

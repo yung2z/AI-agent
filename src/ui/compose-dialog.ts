@@ -9,7 +9,8 @@ import { hint } from "./project-prompt.js";
 import { rubles, table } from "./table.js";
 import { trackProgress } from "../sandbox/progress.js";
 
-export function composeCallbacks(options: DeployCommandOptions, interactive: boolean, updating = false): ComposeLocalOptions {
+export function composeCallbacks(options: DeployCommandOptions, interactive: boolean, updating = false,
+  checkFunds?: (required: number, hours: number) => Promise<void>): ComposeLocalOptions {
   let planner: ReturnType<typeof createLlmClient> | undefined;
   return {
     ...(options.llm !== false ? { prepareApplication: async evidence => {
@@ -63,6 +64,8 @@ export function composeCallbacks(options: DeployCommandOptions, interactive: boo
         ["Круглосуточная работа за 730 ч", rubles(preparation.monthly.totalKopecks)],
       ]));
       for (const assumption of preparation.assumptions) console.error(hint(assumption));
+      if (!checkFunds) throw new Error("Для платного Kubernetes требуется проверка остатка Cloud.ru.");
+      await checkFunds(preparation.planned.totalKopecks, preparation.planned.hours);
       if (preparation.owner.testHours) console.error(hint(`Короткая проверка на ${preparation.planned.hours} ч. Ресурсы удаляются через deploy-cleanup.`));
       if (options.yes) return true;
       if (!interactive) throw new Error("Для платного плана передайте --yes.");

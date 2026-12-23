@@ -37,6 +37,17 @@ export const IntentResponseSchema = IntentProposalSchema.omit({ budgetDraft: tru
   period: BudgetAnswerSchema.shape.period,
 }).nullable() });
 
+// Consultation has no tariff data. Numeric price claims must wait for the executor's quote.
+function deferUnverifiedPrice(text: string): string {
+  const sentences = Array.from(new Intl.Segmenter(undefined, { granularity: "sentence" }).segment(text), part => part.segment);
+  return sentences.map(sentence => {
+    const currency = /\d[\d\s.,]*\s*(?:₽|руб|rub|roubles?|rubles?)|(?:rub|₽)\s*\d/iu.test(sentence);
+    const priceClaim = /\bcosts?\b|\bpriced?\b|\bcheaper\b|\bmore expensive\b|стои(?:т|мость)|обойд[её]тся|дороже|дешевле|цен[ау]/iu.test(sentence);
+    if (!currency || !priceClaim) return sentence;
+    return /[а-яё]/iu.test(sentence) ? "Стоимость покажет смета после сборки. " : "The deployment estimate will show the cost after the build. ";
+  }).join("").trim();
+}
+
 /** The model extracts units and counts. Duration arithmetic belongs to the controller. */
 export function normalizeIntentProposal(value: unknown): IntentProposal {
   const response = IntentResponseSchema.parse(value);
@@ -45,7 +56,8 @@ export function normalizeIntentProposal(value: unknown): IntentProposal {
     amountRub: response.budget.amountRub,
     periodHours: response.budget.period ? response.budget.period.count * hours[response.budget.period.unit] : null,
   } : null;
-  return IntentProposalSchema.parse({ ...response, budgetDraft: draft,
+  return IntentProposalSchema.parse({ ...response, answer: response.answer && deferUnverifiedPrice(response.answer),
+    explanation: deferUnverifiedPrice(response.explanation), budgetDraft: draft,
     budget: draft?.amountRub && draft.periodHours ? draft : null });
 }
 export interface DeploymentIntentEvidence {
@@ -72,9 +84,9 @@ export function applyIntent(proposal: IntentProposal, current: DeploymentSetting
 export function intentPlacementIssue(proposal: IntentProposal, evidence: DeploymentIntentEvidence): string | undefined {
   if (!proposal.target) return "Какой вариант размещения вам подходит?";
   if (evidence.compose && proposal.target !== "managed-kubernetes") return "Для этого Compose-проекта в агенте реализовано размещение компонентов в Managed Kubernetes. Compose на VM и перенос этого состава в Container Apps требуют отдельной реализации. Продолжить с Kubernetes?";
-  if (!evidence.availableTargets.includes(proposal.target)) return "Этот вариант пока не настроен у владельца платформы. Предложите доступное размещение или уточните требования.";
   if (proposal.target === "s3" && (evidence.compose || evidence.analysis?.isStaticFrontend !== true || proposal.kind === "backend" || proposal.database && proposal.database !== "none" || proposal.botMode))
-    return "S3 подходит для статических файлов. Для найденного приложения выберите серверное размещение или уточните состав проекта.";
+    return "S3 раздаёт готовые файлы. Для обработки HTTP-запросов кодом приложения нужен работающий сервер. Обсудим размещение в контейнере или на VM?";
+  if (!evidence.availableTargets.includes(proposal.target)) return "Этот вариант пока не настроен у владельца платформы. Предложите доступное размещение или уточните требования.";
   if (evidence.compose && (proposal.database === "managed" || proposal.database === "existing")) return "Этот Kubernetes-путь запускает PostgreSQL из Compose с постоянным томом. Подключение отдельной Managed PostgreSQL к этому плану ещё требует реализации. Подойдёт PostgreSQL в составе приложения?";
   if (!evidence.compose && proposal.target === "managed-kubernetes") return "Для текущего Kubernetes-исполнителя требуется описание компонентов Compose. Выберите контейнер или VM для этого приложения.";
   if (!evidence.compose && proposal.database === "compose") return "Для PostgreSQL из Compose нужен проект с конфигурацией компонентов. Подключаем существующую базу или создаём Managed PostgreSQL через VM-путь?";

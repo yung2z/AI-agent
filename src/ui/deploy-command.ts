@@ -24,8 +24,11 @@ import { chooseStaticHosting } from "./static-hosting-dialog.js";
 import { configureBot } from "./bot-dialog.js";
 import { composeCallbacks } from "./compose-dialog.js";
 import { discussDeployment } from "./deployment-intent-dialog.js";
+import { trackDeploymentUsage } from "../llm/usage.js";
+import { cloudFunds } from "./cloud-funds.js";
 
 export interface DeployCommandOptions {
+  availableRub?: string;
   guided?: boolean;
   initialRequest?: string;
   intentSummary?: string;
@@ -46,11 +49,15 @@ export interface DeployCommandOptions {
   resume?: string;
 }
 export async function runDeploymentCommand(source: string, options: DeployCommandOptions = {}): Promise<void> {
+  return trackDeploymentUsage(Boolean(options.buildOnly), () => executeDeploymentCommand(source, options));
+}
+
+async function executeDeploymentCommand(source: string, options: DeployCommandOptions): Promise<string | undefined> {
   const sourceError = validateDeploymentSource(source);
   if (sourceError) throw new Error(sourceError);
   const interactive = Boolean(process.stdin.isTTY && process.stderr.isTTY);
   if (interactive && options.llm !== false && !options.guided && !options.advanced && !options.yes && !options.buildOnly && !options.updateJobId && !options.resume && !options.settingsFile && !options.target?.startsWith("local-")) {
-    return runDeploymentCommand(source, await discussDeployment(source, options));
+    return executeDeploymentCommand(source, await discussDeployment(source, options));
   }
   const executor = deploymentExecutor();
   if (!options.target) {
@@ -61,6 +68,8 @@ export async function runDeploymentCommand(source: string, options: DeployComman
   if (options.target && !["cloudru", "vm", "local-http", "local-compose", "local-kubernetes", "managed-kubernetes"].includes(options.target)) throw new Error("Неизвестный исполнитель размещения.");
   const spending = await resolveDeploymentBudget(options, Boolean(interactive), options.savedSettings?.budget);
   const budget = spending?.periodHours === 744 ? spending.amountRub : undefined;
+  const checkFunds = options.buildOnly || options.target?.startsWith("local-")
+    ? undefined : await cloudFunds(options.availableRub);
   if (options.target?.startsWith("local-")) console.error(hint("Включён проверочный запуск на компьютере разработчика. Бюджет сохранится в плане приложения."));
   if (options.target === "local-compose" || options.target === "local-kubernetes" || options.target === "managed-kubernetes") {
     const result = await deployLocalCompose(source, {
@@ -78,11 +87,11 @@ export async function runDeploymentCommand(source: string, options: DeployComman
       ...(options.resume ? { resumeJobId: options.resume } : {}),
       ...(budget === undefined ? {} : { monthlyBudgetRub: budget }),
       ...(spending ? { budget: spending } : {}),
-      ...composeCallbacks(options, Boolean(interactive)),
+      ...composeCallbacks(options, Boolean(interactive), false, checkFunds),
     });
     if (options.json) console.log(JSON.stringify(result, null, 2));
     else console.log(`\n${result.url ? `Сайт запущен ${result.url}` : `Результат ${result.status}`}\nЗадание ${result.jobId}`);
-    return;
+    return result.url ? result.jobId : undefined;
   }
   let input: Record<string, unknown> = options.savedSettings ?? {};
   if (options.settingsFile) {
@@ -135,6 +144,10 @@ export async function runDeploymentCommand(source: string, options: DeployComman
     ...(options.intentSummary ? { intentSummary: options.intentSummary } : {}),
     ...(options.expectedSnapshotHash ? { expectedSnapshotHash: options.expectedSnapshotHash } : {}),
     ...(options.updateJobId ? { updateJobId: options.updateJobId } : {}),
+    ...(interactive ? { approveBuildRetry: async (signal: AbortSignal) => {
+      const choice = await confirm({ message: "Временный сбой сборщика. Повторить сборку этого же снимка?", initialValue: false, output: process.stderr, signal });
+      return choice === true;
+    } } : {}),
     ...(interactive && options.llm !== false ? { diagnose: (evidence, current, signal) => diagnoseInteractively(evidence, current, signal, advanced) } : {}),
     ...(interactive && options.llm !== false ? { reviewRuntime: (observation, analysis, current, signal) => reviewRuntime(observation, analysis, current, signal, advanced, affordableProfiles) } : {}),
     ...(options.entrypoint ? { entrypoint: options.entrypoint } : {}), ...(options.healthPath ? { healthPath: options.healthPath } : {}),
@@ -207,6 +220,7 @@ export async function runDeploymentCommand(source: string, options: DeployComman
     },
     approve: async (review, signal) => {
       if (options.json) console.error(JSON.stringify(review, null, 2)); else printDeploymentReview(review, advanced);
+      await checkFunds?.(review.estimate.scenarios.continuous.totalKopecks + review.estimate.oneTime.registryInitialPullKopecks, review.estimate.periodHours);
       if (options.yes) return true;
       if (!interactive) { console.error("Публикация не подтверждена. Для автоматического запуска передайте --yes."); return false; }
       const response = await confirm({ message: "Опубликовать образ и создать Container Service (расходует облачный бюджет)?",
@@ -217,6 +231,8 @@ export async function runDeploymentCommand(source: string, options: DeployComman
       console.error(table(["S3", "Стоимость"], review.estimate.monthly.map(line => [line.name, rubles(line.kopecks)])));
       console.error(`Оценка на ${budgetPeriod(review.estimate.periodHours)} ${rubles(review.estimate.periodKopecks)}. Загрузка ${rubles(review.estimate.uploadKopecks)}.\nАдрес ${review.url}`);
       for (const assumption of review.estimate.assumptions) console.error(hint(assumption));
+      console.error("S3 оплачивается по факту использования. Cloud.ru рассчитывает и списывает расходы каждый час.");
+      await checkFunds?.(review.estimate.periodKopecks + review.estimate.uploadKopecks, review.estimate.periodHours);
       if (options.yes) return true;
       if (!interactive) return false;
       const response = await confirm({ message: review.updating ? "Обновить сайт в S3 по этой смете?" : "Опубликовать сайт в S3 по этой смете?",
@@ -228,6 +244,7 @@ export async function runDeploymentCommand(source: string, options: DeployComman
       for(const line of review.lines)console.error(`  ${line.name}  ${rubles(line.kopecks)}`);
       if(review.migrationCommand)console.error(`Подготовка БД перед запуском: ${review.migrationCommand}${review.databaseMode==='existing'?' · изменяет существующую базу':''}`);
       for(const assumption of review.assumptions)console.error(hint(assumption));
+      await checkFunds?.((review.periodKopecks ?? review.monthlyKopecks) + review.oneTimeKopecks, review.periodHours ?? 744);
       console.error(hint(`${review.databaseMode === 'none' ? 'Диски VM сохраняются' : 'База и диски сохраняются'} после ошибки. Для HTTPS используется домен sslip.io.`));
       if(options.yes)return true;
       if(!interactive)return false;
@@ -244,4 +261,5 @@ export async function runDeploymentCommand(source: string, options: DeployComman
     if ("report" in result && result.report) console.log(`Расчёт для круглосуточной работы на ${budgetPeriod(result.report.estimate.periodHours)}: ${rubles(result.report.estimate.scenarios.continuous.totalKopecks)}. Дополнительные расходы отдельно.`);
     console.log("История проекта сохранена. Посмотреть: npm run dev -- history");
   } else console.log(`\n${result.mode === "build" ? "Образ собран и проверен" : "Публикация отменена"}. Задание: ${result.jobId}\n`);
+  return "url" in result && result.url ? result.jobId : undefined;
 }

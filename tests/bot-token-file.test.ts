@@ -16,7 +16,7 @@ it("reads a bot token file into the configured runtime variable without printing
   try {
     await writeFile(filename, token + "\n");
     mocks.deploy.mockResolvedValue({ jobId: "fixture", mode: "build" });
-    const options = { target: "cloudru", yes: true, botMode: "polling", botTokenFile: filename,
+    const options = { target: "cloudru", yes: true, availableRub: "100", botMode: "polling", botTokenFile: filename,
       savedSettings: deploymentSettings({ bot: { mode: "webhook", tokenVariable: "TELEGRAM_TOKEN" } }) };
     await runDeploymentCommand("https://github.com/owner/bot", options);
     expect(mocks.deploy.mock.calls.at(-1)?.[1].settings.env).toEqual({ TELEGRAM_TOKEN: token });
@@ -39,11 +39,11 @@ it("keeps proxy credentials in runtime settings and rejects invalid proxy files"
   try {
     mocks.deploy.mockResolvedValue({ jobId: "fixture", mode: "build" });
     await writeFile(filename, proxy);
-    await runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, proxyFile: filename });
+    await runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, availableRub: "100", proxyFile: filename });
     expect(mocks.deploy.mock.calls.at(-1)?.[1].settings.env).toMatchObject({ HTTPS_PROXY: proxy, HTTP_PROXY: proxy, NODE_USE_ENV_PROXY: "1" });
     expect(JSON.stringify(log.mock.calls)).not.toContain("proxy-password");
     await writeFile(filename, "file:///etc/passwd");
-    await expect(runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, proxyFile: filename })).rejects.toThrow("Проверьте файл прокси");
+    await expect(runDeploymentCommand("https://github.com/owner/app", { target: "cloudru", yes: true, availableRub: "100", proxyFile: filename })).rejects.toThrow("Проверьте файл прокси");
   } finally {
     log.mockRestore(); await rm(filename, { force: true }); await rmdir(directory);
   }

@@ -2,15 +2,12 @@ import { randomUUID, randomBytes, createHash } from "node:crypto";
 import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
-import { WORKER_IMAGE, workerCreateArgs, removeSandboxContainer } from "../sandbox/local-docker.js";
 import { RailpackRunner } from "../sandbox/railpack-runner.js";
 import { deploymentSettings, RESOURCE_PROFILES, type DeploymentSettings } from "./settings.js";
-import { SANDBOX_LIMITS, type SandboxJob, type SandboxRunner } from "../sandbox/types.js";
-import { runProcess } from "../sandbox/process.js";
+import { SANDBOX_LIMITS, type SandboxRunner } from "../sandbox/types.js";
 import { CloudruPublisher, type CloudPublisher } from "../cloudru/deploy.js";
 import { loadCloudruConfig, type CloudruConfig } from "../cloudru/config.js";
 import { removeRegistryArtifact, publishDockerImage } from "../cloudru/registry.js";
-import { cleanupManagedKubernetes, expiredManagedKubernetesTest } from "./kubernetes-cloud.js";
 import { healthy, validateHealthPath, verifyTelegramWebhook } from "./health.js";
 import { prepareSource } from "./source.js";
 import { acquireDeployLock, cleanupExpiredContainers, cleanupWorkspace, JOBS_ROOT, loadJobs, saveJob, type DeploymentJob } from "./jobs.js";
@@ -23,22 +20,22 @@ import { authorizeDeployment, loadDeploymentPolicy, loadExecutionLimits, type De
 import { diagnosticEvidence, applyRepair, type DiagnosticEvidence, type RepairSettings } from "./diagnostics.js";
 import type { SandboxResult } from "../sandbox/types.js";
 import { withLlmBudget, type LlmRequestBudget } from "../llm/budget.js";
-import { parseRuntimeStats, type RuntimeObservation } from "./observations.js";
+import { type RuntimeObservation } from "./observations.js";
 import { trackProgress, type ProgressHandler } from "../sandbox/progress.js";
 import { assertUserBudget, monthlyBudget } from "./user-budget.js";
 import { projectIdentity, recordEvent, saveProjectSnapshot } from "./project-history.js";
-import { withTestPostgres } from "../sandbox/postgres-check.js";
 import { deployManagedApplication, type ManagedReview } from "./managed-deployment.js";
 import { createApplicationPlan, inspectDependencyEvidence, type DependencyEvidence } from "./application-plan.js";
 import type { DeploymentPlan } from "../domain/deployment-plan.js";
 import { startApplicationPreview } from "./local-preview.js";
-import { cleanupLocalCompose } from "./compose-local.js";
-import { stopLocalKubernetes } from "./kubernetes-local.js";
 import { loadDeploymentSpec, saveDeploymentSpec } from "./deployment-spec.js";
-import { deployStaticSite, cleanupStaticSite, type StaticReview } from "./static-deployment.js";
+import { deployStaticSite, type StaticReview } from "./static-deployment.js";
 import { TelegramBot } from "../cloudru/telegram.js";
 import { wrapPollingBot } from "../sandbox/bot-runtime.js";
-import { telegramEgress, cleanupTelegramEgress } from "../sandbox/telegram-egress.js";
+import { localHealth } from "./local-health.js";
+export { localHealth } from "./local-health.js";
+import { cleanupJobContainers } from "./deployment-cleanup.js";
+export { cleanupDeployments } from "./deployment-cleanup.js";
 
 export interface DeploymentReview {
   jobId: string; projectId: string; registry: string; image: string; service: string;
@@ -61,6 +58,7 @@ export interface DeployOptions {
   signal?: AbortSignal; approve?: (review: DeploymentReview, signal: AbortSignal) => Promise<boolean>;
   onStep?: (step: string) => void;
   onProgress?: ProgressHandler;
+  approveBuildRetry?: (signal: AbortSignal) => Promise<boolean>;
   diagnose?: (evidence: DiagnosticEvidence, settings: DeploymentSettings, signal: AbortSignal) => Promise<RepairSettings | undefined>;
   reviewRuntime?: (observation: RuntimeObservation, analysis: ProjectAnalysis, settings: DeploymentSettings, signal: AbortSignal) => Promise<DeploymentSettings["profile"]>;
 }
@@ -79,70 +77,10 @@ export interface DeployDependencies {
 
 export { publishDockerImage } from "../cloudru/registry.js";
 
-export async function localHealth(image: string, sandbox: SandboxJob, healthPath: string, signal: AbortSignal, settings = deploymentSettings(), databaseNetwork?: string): Promise<RuntimeObservation | void> {
-  if (settings.database && !databaseNetwork) return withTestPostgres(image, sandbox, settings, signal,
-    (testSettings, network) => localHealth(image, sandbox, healthPath, signal, testSettings, network));
-  if (databaseNetwork && databaseNetwork !== `agent-dbnet-${sandbox.id}`) throw new Error("Недопустимая сеть проверки БД.");
-  const name = `agent-check-${sandbox.id}`;
-  // A polling preflight must never consume real updates or compete with the running release.
-  const egress = settings.bot?.mode === "webhook" ? await telegramEgress(sandbox.id, signal) : undefined;
-  const args = workerCreateArgs(sandbox);
-  args[args.indexOf(`agent-job-${sandbox.id}`)] = name;
-  args[args.indexOf("bridge")] = egress?.network ?? databaseNetwork ?? "none";
-  args[args.indexOf("--cpus") + 1] = RESOURCE_PROFILES[settings.profile].cpu;
-  args[args.indexOf("--memory") + 1] = settings.profile === "small" ? "512m" : "2048m";
-  args[args.indexOf("--memory-swap") + 1] = args[args.indexOf("--memory") + 1]!;
-  args[args.length - 1] = image;
-  args[args.indexOf("--log-driver") + 1] = "local";
-  args.splice(args.length - 1, 0, "--log-opt", "max-size=1m", "--log-opt", "max-file=1", "--log-opt", "compress=false");
-  args.splice(args.length - 1, 0, "--env", `PORT=${settings.port}`, "--env", "NODE_ENV=production");
-  if (egress) args.splice(args.length - 1, 0, "--add-host", `api.telegram.org:${egress.address}`);
-  const envFile = path.join(sandbox.directory, "runtime.env");
-  if (Object.keys(settings.env).length) {
-    if (Object.values(settings.env).some((value) => /[\r\n]/.test(value))) throw new Error("Многострочные переменные runtime пока не поддерживаются.");
-    await writeFile(envFile, Object.entries(settings.env).map(([key, value]) => `${key}=${value}`).join("\n"), { mode: 0o600 });
-    args.splice(args.length - 1, 0, "--env-file", envFile);
-  }
-  const command = (argv: string[]) => runProcess("docker", argv, { signal, timeoutMs: 30_000, label: "Локальная проверка приложения" });
-  try {
-    await command(args); await command(["start", name]);
-    const startupDeadline = Date.now() + 90_000;
-    const code = `const r=require('http').get({host:'127.0.0.1',port:${settings.port},path:${JSON.stringify(healthPath)}},s=>{s.destroy();process.exit(s.statusCode>=200&&s.statusCode<400?0:1)});r.setTimeout(2000,()=>{r.destroy();process.exit(1)});r.on('error',()=>process.exit(1));`;
-    for (let attempt = 0; attempt < 60 && Date.now() < startupDeadline; attempt++) {
-      try { await command(["run", "--rm", "--name", `agent-probe-${sandbox.id}`, "--label", "deploy-agent.managed=true", "--label", `deploy-agent.expires=${sandbox.expiresAt}`,
-        "--network", `container:${name}`, "--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges", "--user", "1000:1000",
-        "--memory", "128m", "--pids-limit", "32", "--entrypoint", "node", WORKER_IMAGE, "-e", code]);
-        try { return parseRuntimeStats(JSON.parse(await command(["stats", "--no-stream", "--format", "{{json .}}", name]))); }
-        catch { signal.throwIfAborted(); return parseRuntimeStats({}); }
-      }
-      catch {
-        signal.throwIfAborted();
-        const running = await command(["inspect", "--format", "{{.State.Running}}", name]);
-        if (running === "false") break;
-        await delay(1000, undefined, { signal });
-      }
-    }
-    throw new Error(`Приложение не прошло локальный health check на порту ${settings.port}. Проверьте запуск, переменные и привязку к 0.0.0.0.`);
-  } catch (error) {
-    try {
-      const state = JSON.parse(await command(["inspect", "--format", "{{json .State}}", name]));
-      await writeFile(path.join(sandbox.directory, "runtime-state.json"), JSON.stringify({
-        containerStatus: state.Status, exitCode: state.ExitCode, oomKilled: state.OOMKilled,
-      }), { mode: 0o600 });
-    } catch { /* Failure to inspect is not evidence of an application exit. */ }
-    await runProcess("docker", ["logs", "--tail", "100", name], { signal, timeoutMs: 10_000, label: "Диагностика запуска",
-      stdoutFile: path.join(sandbox.directory, "runtime-stdout.log"), stderrFile: path.join(sandbox.directory, "runtime-stderr.log") }).catch(() => {});
-    throw error;
-  } finally {
-    await removeSandboxContainer(`agent-probe-${sandbox.id}`); await removeSandboxContainer(name); await rm(envFile, { force: true });
-    if (egress) await cleanupTelegramEgress(sandbox.id);
-  }
-}
-
 export async function deployProject(source: string, options: DeployOptions = {}, deps: DeployDependencies = {}) {
   const userBudget = options.monthlyBudgetRub === undefined ? undefined : monthlyBudget(options.monthlyBudgetRub);
   const executionLimits = deps.policy ?? await loadExecutionLimits();
-  const llmBudget: LlmRequestBudget = { maxRequests: 3 + executionLimits.maxDiagnosticAttempts, requests: 0, inputBytes: 0, maxKopecks: executionLimits.maxLlmRubPerJob * 100 };
+  const llmBudget: LlmRequestBudget = { maxRequests: Number.MAX_SAFE_INTEGER, requests: 0, inputBytes: 0 };
   if ("llmTariff" in executionLimits && executionLimits.llmTariff) llmBudget.ownerTariff = executionLimits.llmTariff;
   let settings = deploymentSettings({ ...options.settings, ...(options.healthPath ? { healthPath: options.healthPath } : {}) });
   let healthPath = validateHealthPath(options.healthPath ?? settings.healthPath);
@@ -168,6 +106,7 @@ export async function deployProject(source: string, options: DeployOptions = {},
   const step = async (status: DeploymentJob["status"]) => { job.status = status; await saveJob(directory, job); await recordEvent(directory, status); options.onStep?.(status); };
   try {
     await mkdir(directory, { mode: 0o700 }); await saveJob(directory, job);
+    await recordEvent(directory, "preparing");
     if (options.intentSummary) await writeFile(path.join(directory, "deployment-intent.json"), JSON.stringify({ summary: options.intentSummary, conversationId: options.conversationId }), { mode: 0o600 });
     if (options.updateJobId) {
       previous = (await loadJobs(jobsRoot)).find(({ job: saved }) => saved.id === options.updateJobId);
@@ -248,6 +187,7 @@ export async function deployProject(source: string, options: DeployOptions = {},
         }
         throw error;
       }
+      if (transient && options.approveBuildRetry && !await options.approveBuildRetry(signal)) throw error;
       await runner.cleanup();
       diagnosesUsed++;
       await recordEvent(directory, `diagnosing-${stage}`);
@@ -543,81 +483,6 @@ export async function deployProject(source: string, options: DeployOptions = {},
     await release();
     if (failures.length) throw new Error(`Задание ${id}: ${job.error}`);
   }
-}
-
-export async function cleanupDeployments(jobId?: string, purgeData = false): Promise<{ cleaned: string[] }> {
-  const release = await acquireDeployLock();
-  try {
-    await cleanupExpiredContainers();
-    const jobs = await loadJobs(); const cleaned: string[] = [];
-    const requested = jobId ? jobs.find(item => item.job.id === jobId) : undefined;
-    if (requested?.job.previousJobId && !requested.job.deployed && requested.job.status !== "completed") {
-      throw new Error(`Это прерванное обновление. Выполните update-recover ${requested.job.id}, затем удаляйте приложение по ID работающей версии.`);
-    }
-    const requestedRoot = requested ? requested.job.deploymentId ?? requested.job.id : undefined;
-    for (const { directory, job } of jobs) {
-      const expiredKubernetes = !jobId && job.deploymentTarget === "managed-kubernetes" && job.expiresAt <= Date.now() && await expiredManagedKubernetesTest(job.id);
-      if (jobId ? (job.deploymentId ?? job.id) !== requestedRoot : !expiredKubernetes && (job.deployed || job.status === "completed" || job.expiresAt > Date.now())) continue;
-      if (job.previousJobId && !job.deployed && job.status !== "completed") continue;
-      if(job.deploymentTarget==='vm')throw new Error(`Задание ${job.id} использует VM. Проверьте ресурсы командой infrastructure-status ${job.id}; очистка выполняется через infrastructure-cleanup.`);
-      if (job.deploymentTarget === "s3") {
-        await cleanupStaticSite(directory, job);
-        cleaned.push(job.id);
-        continue;
-      }
-      if (job.deploymentTarget === "managed-kubernetes") {
-        await cleanupManagedKubernetes(job.id, undefined, purgeData);
-        cleaned.push(job.id);
-        continue;
-      }
-      if (job.deploymentTarget === "local-compose" || job.deploymentTarget === "local-kubernetes") {
-        if (!jobId) continue;
-        if (job.deploymentTarget === "local-compose") await cleanupLocalCompose(job.id, purgeData);
-        else await stopLocalKubernetes(job.id);
-        cleaned.push(job.id);
-        continue;
-      }
-      await cleanupJobContainers(job.id);
-      if (job.createAttempted && job.service) {
-        if (job.botUrl && job.url) {
-          const spec = await loadDeploymentSpec(directory, job);
-          if (spec.settings.bot?.mode === "webhook") {
-            const token = spec.settings.env[spec.settings.bot.tokenVariable];
-            if (token) await new TelegramBot(token).removeOwnedWebhook(job.url + spec.settings.bot.webhookPath, AbortSignal.timeout(20000));
-          }
-        }
-        const config = loadCloudruConfig();
-        if (config.projectId !== job.projectId || config.registry !== job.registry) throw new Error("Для очистки нужны настройки исходного проекта и реестра.");
-        await new CloudruPublisher(config).removeOwned(job.service, job.serviceOwnerId ?? job.id);
-        job.createAttempted = false;
-        job.deployed = false; delete job.url;
-        await saveJob(directory, job);
-      }
-      if (job.publishAttempted) {
-        const config = loadCloudruConfig();
-        if (config.projectId !== job.projectId || config.registry !== job.registry) throw new Error("Для очистки образа нужны настройки исходного проекта.");
-        try { await removeRegistryArtifact(config, job.id); job.publishAttempted = false; }
-        catch (error) { job.status = "cleanup-required"; await saveJob(directory, job); throw error; }
-      }
-      job.status = "cancelled"; await saveJob(directory, job);
-      // Only fixed children of a validated UUID job directory may be recursively deleted.
-      await cleanupWorkspace(directory, job.id);
-      for (const image of [`deploy-agent-local:${job.id}`, ...(job.registry ? [`${job.registry}/agent-${job.id}:snapshot`] : [])]) {
-        await runProcess("docker", ["image", "rm", image], { timeoutMs: 30_000 }).catch(() => {});
-      }
-      cleaned.push(job.id);
-    }
-    if (jobId && !cleaned.length) throw new Error("Задание не найдено.");
-    return { cleaned };
-  } finally { await release(); }
-}
-
-async function cleanupJobContainers(id: string): Promise<void> {
-  await cleanupTelegramEgress(id);
-  await removeSandboxContainer(`agent-buildkit-${id}`);
-  await removeSandboxContainer(`agent-probe-${id}`);
-  await removeSandboxContainer(`agent-job-${id}`);
-  await removeSandboxContainer(`agent-check-${id}`);
 }
 
 export async function inspectSandbox(source: string, options: { entrypoint?: string; onStep?: (step: string) => void } = {}) {
