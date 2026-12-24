@@ -2,7 +2,7 @@ import { createHash } from "node:crypto";
 import { appendFile, readFile, stat, writeFile } from "node:fs/promises";
 import path from "node:path";
 import type { ProjectAnalysis } from "../railpack.js";
-import type { DeploymentSettings } from "./settings.js";
+import { runtimeNames, type DeploymentSettings } from "./settings.js";
 import type { DeploymentPlan } from "../domain/deployment-plan.js";
 import type { DependencyEvidence } from "./application-plan.js";
 
@@ -37,7 +37,7 @@ export async function saveProjectSnapshot(directory: string, source: string, ana
     configuration: { kind: settings.kind, appDirectory: settings.appDirectory, staticDirectory: settings.staticDirectory,
       staticHosting: settings.staticHosting, port: settings.port, healthPath: settings.healthPath,
       profile: settings.profile, keepWarm: settings.keepWarm, purpose: settings.purpose, customStart: Boolean(settings.startCommand), customTests: Boolean(settings.testCommand),
-      runtimeVariableNames: Object.keys(settings.env), buildVariableNames: Object.keys(settings.buildEnv),
+      runtimeVariableNames: runtimeNames(settings), buildVariableNames: Object.keys(settings.buildEnv),
       runtimeVersionOverrides:settings.runtimeVersions, budget: settings.budget ?? null,
       ...(settings.database?{database:{mode:settings.database.mode,connectionVariable:settings.database.connectionVariable,hasMigrationCommand:Boolean(settings.database.migrationCommand)}}:{}) }, monthlyBudgetRub: budget ?? null,
   }, null, 2), { mode: 0o600 });

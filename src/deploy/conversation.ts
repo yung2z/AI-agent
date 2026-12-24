@@ -21,6 +21,7 @@ export const PreferencesAnswerSchema = z.strictObject({
 
 export function conversationAnswer(value: string, maximum = 1000): string {
   const text = z.string().trim().min(1).max(maximum).parse(value);
+  if (/scsm:\/\//i.test(text)) throw new Error("Ссылку Secret Management задайте отдельно при настройке переменных запуска.");
   if (hasUnsafeControls(text)) throw new Error("Введите ответ обычным текстом.");
   if (/\b(?:[a-z0-9]+[_-])*(?:password|secret|token|credentials?|private[_-]?key|access[_-]?key|api[_-]?key)["']?\s*[:=]|[a-z][a-z0-9+.-]*:\/\/[^\s/]+:[^\s/]+@|\b\d{5,15}:[A-Za-z0-9_-]{25,}|-----BEGIN[^\r\n]*PRIVATE KEY-----|\bBearer\s+[A-Za-z0-9_.=-]{8,}/i.test(text))
     throw new Error("Секрет передаётся отдельно через скрытое поле переменных приложения. Опишите здесь только требования к запуску.");

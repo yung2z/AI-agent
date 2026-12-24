@@ -72,6 +72,7 @@ async function executeDeploymentCommand(source: string, options: DeployCommandOp
     ? undefined : await cloudFunds(options.availableRub);
   if (options.target?.startsWith("local-")) console.error(hint("Включён проверочный запуск на компьютере разработчика. Бюджет сохранится в плане приложения."));
   if (options.target === "local-compose" || options.target === "local-kubernetes" || options.target === "managed-kubernetes") {
+    if (options.settingsFile || options.savedSettings?.secretRefs) throw new Error("Для Compose не поддерживается файл настроек Container Apps. Ссылки Secret Management недоступны.");
     const result = await deployLocalCompose(source, {
       ...(options.conversationId ? { conversationId: options.conversationId } : {}),
       ...(options.intentSummary ? { intentSummary: options.intentSummary } : {}),
@@ -202,7 +203,7 @@ async function executeDeploymentCommand(source: string, options: DeployCommandOp
         if (choice) selectedDefaults.bot = { mode: "webhook", tokenVariable: "BOT_TOKEN", secretVariable: "TELEGRAM_WEBHOOK_SECRET", webhookPath: "/telegram/webhook" };
       }
       if (interactive && selectedDefaults.bot) await configureBot(selectedDefaults, signal);
-      const configured = interactive ? await configureDeployment(analysis, selectedDefaults, signal, options.llm ?? true, Boolean(options.port || input.port), { advanced, guided: options.guided ?? false, ...(affordableProfiles ? { affordableProfiles } : {}) }) : selectedDefaults;
+      const configured = interactive ? await configureDeployment(analysis, selectedDefaults, signal, options.llm ?? true, Boolean(options.port || input.port), { advanced, guided: options.guided ?? false, allowSecretRefs: !localPreview && !options.buildOnly, ...(affordableProfiles ? { affordableProfiles } : {}) }) : selectedDefaults;
       if (interactive && configured.kind === "frontend" && configured.compute !== "vm" && !localPreview && !options.hosting && !options.updateJobId) {
         await chooseStaticHosting(configured, signal);
       }

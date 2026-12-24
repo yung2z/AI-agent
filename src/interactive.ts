@@ -8,8 +8,10 @@ import { isCancel, select } from "@clack/prompts";
 import { loadJobs } from "./deploy/jobs.js";
 import { projectIdentity } from "./deploy/project-history.js";
 import { DeploymentCancelledError } from "./domain/errors.js";
+import { checkSetup } from "./cli/setup.js";
 
 export async function runInteractive(): Promise<void> {
+  checkSetup();
   console.log("\nAI Deployment Agent · из репозитория в работающий сайт");
   console.error(hint("Опишите задачу и вставьте GitHub-ссылку одним сообщением → согласуйте план и стоимость → получите ссылку.\nВведите «проекты», чтобы посмотреть приложения, контекст или удалить деплой.\nИстория: npm run dev -- history · Подробный режим: deploy --advanced · q / Ctrl+C — выход.\n"));
   while (true) {

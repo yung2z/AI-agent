@@ -9,6 +9,19 @@ import { planningInput } from "./fixtures/planning-input.js";
 const analysis = { ...JSON.parse(planningInput).analysis, hasStartCommand: false, isStaticFrontend: false };
 afterEach(() => vi.resetAllMocks());
 
+it("binds a discovered runtime variable by reference without requesting the key", async () => {
+  mocks.select.mockResolvedValue("secret");
+  mocks.text.mockResolvedValue("scsm://demo-app");
+  mocks.confirm.mockResolvedValue(false);
+  const settings = await configureDeployment({ ...analysis, hasStartCommand: true, environmentVariables: [
+    { name: "APP_TOKEN", phase: "runtime" },
+  ] }, deploymentSettings({ kind: "backend" }), AbortSignal.timeout(1000), false, false,
+  { guided: true, advanced: false, allowSecretRefs: true });
+  expect(settings.secretRefs).toEqual({ APP_TOKEN: "scsm://demo-app" });
+  expect(settings.env).toEqual({});
+  expect(mocks.password).not.toHaveBeenCalled();
+});
+
 it("uses freeform requirements to update the recommendation without repeating an answered cold-start question", async () => {
   vi.spyOn(console, "error").mockImplementation(() => {});
   mocks.advice.mockResolvedValue({ profile: "small", explanation: "Демо со сном", missing: [], questions: [

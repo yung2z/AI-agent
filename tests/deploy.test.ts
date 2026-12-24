@@ -61,6 +61,25 @@ it("preserves pending Kubernetes cleanup when deploying an unrelated container a
   expect(deps.cleanupJobContainers).not.toHaveBeenCalledWith(id);
 });
 
+it("keeps secret references out of the builder, local app and project history and binds them at publication", async () => {
+  const deps = dependencies();
+  deps.runner.configure = vi.fn();
+  const secretRefs = { API_KEY: "scsm://demo-app" };
+  const result = await deployProject(source, { settings: { secretRefs }, approve: async review => {
+    expect(review.environmentNames).toContain("API_KEY");
+    return true;
+  } }, deps);
+  expect(JSON.stringify(deps.runner.configure.mock.calls)).not.toContain("demo-app");
+  expect(JSON.stringify(deps.localHealth.mock.calls[0][4])).not.toContain("demo-app");
+  const snapshot = await readFile(path.join(jobsRoot, result.jobId, "project.json"), "utf8");
+  expect(snapshot).toContain("API_KEY");
+  expect(snapshot).not.toContain("demo-app");
+  const [name, image, id, , settings] = deps.publisher.create.mock.calls[0];
+  const body = containerPayload(config, name, image, id, settings);
+  expect(body.template.containers[0]!.env).toContainEqual({ name: "API_KEY", type: "secret", value: "demo-app" });
+  expect(JSON.parse(await readFile(path.join(root, "private", id + ".json"), "utf8")).settings.secretRefs).toEqual(secretRefs);
+});
+
 it("updates the owned Container Service and preserves its URL and previous release", async () => {
   const deps = dependencies();
   deps.publisher.update = vi.fn().mockResolvedValue(undefined);

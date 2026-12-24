@@ -100,6 +100,10 @@ export async function diagnoseInteractively(evidence: DiagnosticEvidence, settin
     options: [{ value: "small" as const, label: "0.2 vCPU / 512 МиБ" }, { value: "standard" as const, label: "1 vCPU / 2 ГиБ" }] })) };
   const env: Record<string, string> = {};
   for (const name of diagnosis.environmentNames) {
+    if (Object.hasOwn(settings.secretRefs ?? {}, name)) {
+      console.error(`${name} привязана к Secret Management и недоступна локально. Не вводите секрет в CLI.`);
+      continue;
+    }
     const value = answer(await password({ ...common, message: `${name}: значение приложения (пусто — пропустить)` }));
     if (value) env[name] = value;
   }

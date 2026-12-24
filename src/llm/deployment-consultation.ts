@@ -8,7 +8,7 @@ import type { RequestJson } from "./transport.js";
 export function createDeploymentConsultation(requestJson: RequestJson) {
   return {
     async proposeDeploymentIntent(evidence: DeploymentIntentEvidence, messages: ConversationMessage[], current: DeploymentSettings, agreed: IntentProposal | null = null) {
-      const { env, buildEnv, expectedRps, ...preferences } = current;
+      const { env, buildEnv, secretRefs, expectedRps, ...preferences } = current;
       const modelBudget = (budget: { amountRub: number | null; periodHours: number | null } | null | undefined) => budget ? {
         amountRub: budget.amountRub, period: budget.periodHours === null ? null : { unit: "hour", count: budget.periodHours },
       } : null;
@@ -19,7 +19,7 @@ export function createDeploymentConsultation(requestJson: RequestJson) {
       const englishRequest = !/[а-яё]/i.test(prose) && /\b(?:why|what|how|please|would|can|want|need|my)\b/i.test(prose);
       const input = JSON.stringify({ evidence,
         agreed: agreed ? { ...agreedPreferences, budget: modelBudget(agreed.budget ?? budgetDraft) } : null,
-        current: { ...preferences, budget: modelBudget(preferences.budget) }, containerProfiles: RESOURCE_PROFILES, runtimeVariableNames: Object.keys(env), publicBuildVariableNames: Object.keys(buildEnv),
+        current: { ...preferences, budget: modelBudget(preferences.budget) }, containerProfiles: RESOURCE_PROFILES, runtimeVariableNames: [...Object.keys(env), ...Object.keys(secretRefs ?? {})], publicBuildVariableNames: Object.keys(buildEnv),
         messages: conversation, latestUserMessage });
       if (Buffer.byteLength(input) > 48_000) throw new SafeModelError("Диалог слишком большой. Начните новый план с кратким описанием требований.");
       return normalizeIntentProposal(await requestJson(

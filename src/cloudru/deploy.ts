@@ -18,7 +18,9 @@ export function containerPayload(config: CloudruConfig, name: string, image: str
       containers: [{ name: "main-app", image, containerPort: settings.port,
         resources: { cpu: resources.cpu, memory: resources.memory },
         env: [{ name: "NODE_ENV", value: "production" },
-          ...Object.entries(settings.env).map(([name, value]) => ({ name, value }))] }],
+          ...Object.entries(settings.env).map(([name, value]) => ({ name, value })),
+          ...Object.entries(settings.secretRefs ?? {}).map(([name, ref]) =>
+            ({ name, type: "secret", value: ref.slice("scsm://".length) }))] }],
     },
   };
 }

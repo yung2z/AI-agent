@@ -6,6 +6,9 @@ import { budgetPeriod } from "../deploy/user-budget.js";
 
 export function printDeploymentPlan(analysis: ProjectAnalysis, settings: DeploymentSettings, advanced = false, preview = false): void {
   const resource = RESOURCE_PROFILES[settings.profile];
+  if (Object.keys(settings.secretRefs ?? {}).length) {
+    console.error(`Secret Management при запуске в Cloud.ru: ${Object.keys(settings.secretRefs!).join(", ")}. Локальная проверка пройдёт без этих ключей. Доверяйте секреты только проверенному коду.`);
+  }
   const frontend = settings.kind === "frontend" || settings.kind === "auto" && analysis.isStaticFrontend;
   if (!preview && frontend && settings.staticHosting === "s3") {
     console.error("\nПлан статического сайта");

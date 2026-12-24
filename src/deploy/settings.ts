@@ -6,6 +6,11 @@ export const RESOURCE_PROFILES = {
   standard: { cpu: "1", memory: "2Gi", minInstances: 0, maxInstances: 1 },
 } as const;
 const environment = z.record(z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), z.string().max(8192));
+// Explicit local URI prevents a pasted credential from being taken for a reference.
+export const SecretReference = z.string().regex(/^scsm:\/\/[a-zA-Z0-9][a-zA-Z0-9_-]{0,62}$/);
+export function runtimeNames(settings: DeploymentSettings): string[] {
+  return [...Object.keys(settings.env), ...Object.keys(settings.secretRefs ?? {})];
+}
 const runtimeName = z.enum(["node", "python", "ruby", "go", "php", "java", "bun", "deno", "rust", "elixir", "gleam"]);
 export const DeploymentSettingsSchema = z.strictObject({
   budget: UserBudgetSchema.optional(),
@@ -31,6 +36,7 @@ export const DeploymentSettingsSchema = z.strictObject({
   testCommand: z.string().trim().min(1).max(300).optional(),
   appDirectory: z.string().regex(/^(?:\.|[a-zA-Z0-9_-]+(?:\/[a-zA-Z0-9_-]+)*)$/).max(200).default("."),
   env: environment.default({}),
+  secretRefs: z.record(z.string().regex(/^[A-Z][A-Z0-9_]{0,63}$/), SecretReference).optional(),
   buildEnv: environment.default({}),
   runtimeVersions: z.partialRecord(runtimeName, z.string().regex(/^\d{1,2}(?:\.\d{1,3}){0,2}$/).max(16)).default({}),
   database: z.strictObject({ mode: z.enum(["existing", "managed"]),
@@ -42,8 +48,17 @@ export type DeploymentSettings = z.infer<typeof DeploymentSettingsSchema>;
 export function deploymentSettings(input: unknown = {}): DeploymentSettings {
   const settings = DeploymentSettingsSchema.parse(input);
   if (settings.compute === "vm" && settings.staticHosting === "s3") throw new Error("Выберите S3 или виртуальную машину для размещения приложения.");
-  if (Object.keys(settings.env).length + Object.keys(settings.buildEnv).length + Object.keys(settings.runtimeVersions).length > 40) throw new Error("Не более 40 переменных приложения.");
-  for (const name of [...Object.keys(settings.env), ...Object.keys(settings.buildEnv), ...(settings.database ? [settings.database.connectionVariable] : []),
+  const refs = Object.keys(settings.secretRefs ?? {});
+  if (refs.length && (settings.compute !== "container" || settings.kind === "frontend" || settings.staticHosting === "s3" || settings.database || settings.bot))
+    throw new Error("Ссылки Secret Management доступны для серверных приложений Container Apps.");
+  for (const name of refs) {
+    if (Object.hasOwn(settings.env, name) || Object.hasOwn(settings.buildEnv, name) || /^(VITE_|REACT_APP_|NEXT_PUBLIC_|PUBLIC_|NUXT_PUBLIC_)/.test(name))
+      throw new Error("Секрету нужна отдельная непубличная переменная запуска.");
+  }
+  if ([...Object.values(settings.env), ...Object.values(settings.buildEnv)].some(value => /^\s*scsm:\/\//i.test(value)))
+    throw new Error("Используйте Secret Management вместо текстового значения ссылки.");
+  if (runtimeNames(settings).length + Object.keys(settings.buildEnv).length + Object.keys(settings.runtimeVersions).length > 40) throw new Error("Не более 40 переменных приложения.");
+  for (const name of [...runtimeNames(settings), ...Object.keys(settings.buildEnv), ...(settings.database ? [settings.database.connectionVariable] : []),
     ...(settings.bot ? [settings.bot.tokenVariable, settings.bot.secretVariable] : [])]) {
     if (/^(?:CLOUDRU_|GIGACHAT_|LLM_|DOCKER_|BUILDKIT_|RAILPACK_|MISE_|NPM_CONFIG_|DEPLOY_POLICY_FILE$|NODE_OPTIONS$|LD_|PATH$|HOME$|PORT$|NODE_ENV$)/i.test(name)) throw new Error("Зарезервированная переменная приложения.");
   }

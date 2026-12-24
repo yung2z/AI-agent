@@ -5,6 +5,7 @@ import { runInteractive } from "../interactive.js";
 import { checkCloudruAccess } from "../cloudru/check.js";
 import { loadCloudruConfig } from "../cloudru/config.js";
 import { hint, promptProject } from "../ui/project-prompt.js";
+import { checkSetup } from "./setup.js";
 
 interface ProjectOptions {
   railpackPath?: string;
@@ -21,6 +22,12 @@ function railpackOptions(options: ProjectOptions) {
 }
 
 export function registerAnalysisCommands(program: Command): void {
+  program.command("setup-check")
+    .description("Проверить настройки CLI без сетевых запросов и вывода ключей")
+    .action(() => {
+      if (checkSetup()) console.log("Базовые настройки CLI заполнены.");
+      else process.exitCode = 1;
+    });
   program.command("interactive")
     .description("Интерактивно настроить, собрать и развернуть проект через Railpack")
     .action(runInteractive);

@@ -3,7 +3,7 @@ import { mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import path from "node:path";
 import { setTimeout as delay } from "node:timers/promises";
 import { RailpackRunner } from "../sandbox/railpack-runner.js";
-import { deploymentSettings, RESOURCE_PROFILES, type DeploymentSettings } from "./settings.js";
+import { deploymentSettings, runtimeNames, RESOURCE_PROFILES, type DeploymentSettings } from "./settings.js";
 import { SANDBOX_LIMITS, type SandboxRunner } from "../sandbox/types.js";
 import { CloudruPublisher, type CloudPublisher } from "../cloudru/deploy.js";
 import { loadCloudruConfig, type CloudruConfig } from "../cloudru/config.js";
@@ -221,6 +221,12 @@ export async function deployProject(source: string, options: DeployOptions = {},
     const analyzedDirectory = settings.appDirectory;
     if (options.configure) settings = deploymentSettings(await abortable(withLlmBudget(llmBudget, () => options.configure!(analysis, settings, signal, applicationPlan, dependencyEvidence)), signal));
     if (settings.appDirectory !== analyzedDirectory) throw new Error("Для изменения каталога приложения нужен новый анализ.");
+    if (Object.keys(settings.secretRefs ?? {}).length) {
+      if (options.localPreview || options.buildOnly || analysis.isStaticFrontend) throw new Error("Ссылки на секреты требуют публикации серверного приложения в Container Apps.");
+      for (const variable of analysis.environmentVariables ?? []) {
+        if (variable.phase === "build" && Object.hasOwn(settings.secretRefs!, variable.name)) throw new Error("Секрет нельзя передать в публичную сборку.");
+      }
+    }
     await saveProjectSnapshot(directory, prepared.directory, analysis, settings, userBudget, applicationPlan, dependencyEvidence);
     healthPath = validateHealthPath(settings.healthPath);
     let botIdentity: { id: number; is_bot: true; username: string } | undefined;
@@ -240,7 +246,8 @@ export async function deployProject(source: string, options: DeployOptions = {},
     for (let attempt = 0; attempt <= executionLimits.maxDiagnosticAttempts; attempt++) {
       let stage: "build" | "health" = "build";
       try {
-        runner.configure?.(settings);
+        const { secretRefs, ...localSettings } = settings;
+        runner.configure?.(localSettings);
         await step("dependencies"); await runner.execute("dependencies", signal);
         await step("building"); await runner.execute("build-test", signal);
         result = await runner.collect(signal);
@@ -248,9 +255,12 @@ export async function deployProject(source: string, options: DeployOptions = {},
         job.image = result.image; stage = "health";
         options.onStep?.("checking-local");
         await recordEvent(directory, "checking-local");
-        observation = await trackProgress(`Проверяем запуск приложения и HTTP на порту ${settings.port}`, () => (deps.localHealth ?? localHealth)(result!.image, sandbox, healthPath, signal, settings), options.onProgress);
+        observation = await trackProgress(`Проверяем запуск приложения и HTTP на порту ${settings.port}`, () => (deps.localHealth ?? localHealth)(result!.image, sandbox, healthPath, signal, localSettings), options.onProgress);
         break;
       } catch (error) {
+        if (stage === "health" && Object.keys(settings.secretRefs ?? {}).length && !signal.aborted) {
+          options.onProgress?.({ message: "Локальный запуск не прошёл. Облачные секреты доступны только в Container Apps. Проверьте запуск без них, не вводите значения в чат.", elapsedSeconds: 0 });
+        }
         await repairFailure(stage, analysis, error);
         analysis = await analyzeSnapshot();
       }
@@ -262,7 +272,8 @@ export async function deployProject(source: string, options: DeployOptions = {},
       if (revised.profile !== settings.profile) {
         settings = revised;
         await saveProjectSnapshot(directory, prepared.directory, analysis, settings, userBudget);
-        observation = await (deps.localHealth ?? localHealth)(result.image, sandbox, healthPath, signal, settings);
+        const { secretRefs, ...localSettings } = settings;
+        observation = await (deps.localHealth ?? localHealth)(result.image, sandbox, healthPath, signal, localSettings);
       }
     }
     if (settings.budget) { job.budget = settings.budget; await saveJob(directory, job); }
@@ -351,7 +362,7 @@ export async function deployProject(source: string, options: DeployOptions = {},
     await step("awaiting-approval");
     const approved = await abortable(options.approve?.(structuredClone({ jobId: id, projectId: config.projectId, registry: config.registry,
       image: target, service: job.service, resources: { ...RESOURCE_PROFILES[settings.profile], minInstances: settings.keepWarm ? 1 : 0 }, snapshotHash: prepared.hash, sourceIdentity: prepared.identity,
-      port: settings.port, environmentNames: Object.keys(settings.env), buildEnvironmentNames: Object.keys(settings.buildEnv), estimate, planDigest, ...(userBudget === undefined ? {} : { monthlyBudgetRub: userBudget }) }), signal) ?? Promise.resolve(false), signal);
+      port: settings.port, environmentNames: runtimeNames(settings), buildEnvironmentNames: Object.keys(settings.buildEnv), estimate, planDigest, ...(userBudget === undefined ? {} : { monthlyBudgetRub: userBudget }) }), signal) ?? Promise.resolve(false), signal);
     if (!approved) { await step("cancelled"); return { mode: "deploy", jobId: id, status: "cancelled", image: result.image }; }
     signal.throwIfAborted();
     assertCurrentCatalog(catalog);

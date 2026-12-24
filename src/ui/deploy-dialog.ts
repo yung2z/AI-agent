@@ -1,6 +1,6 @@
 import { confirm, isCancel, password, select, text } from "@clack/prompts";
 import type { ProjectAnalysis } from "../railpack.js";
-import { deploymentSettings, type DeploymentSettings } from "../deploy/settings.js";
+import { deploymentSettings, SecretReference, type DeploymentSettings } from "../deploy/settings.js";
 import { createLlmClient } from "../llm/client.js";
 import { loadLlmConfig } from "../config.js";
 import { hint } from "./project-prompt.js";
@@ -12,7 +12,7 @@ function answer<T>(value: T): Exclude<T, symbol> {
   return value as Exclude<T, symbol>;
 }
 export async function configureDeployment(analysis: ProjectAnalysis, defaults: DeploymentSettings, signal: AbortSignal, llm = true, portProvided = false,
-  experience: { advanced: boolean; guided?: boolean; affordableProfiles?: DeploymentSettings["profile"][] } = { advanced: true }): Promise<DeploymentSettings> {
+  experience: { advanced: boolean; guided?: boolean; allowSecretRefs?: boolean; affordableProfiles?: DeploymentSettings["profile"][] } = { advanced: true }): Promise<DeploymentSettings> {
   const advanced = experience.advanced;
   console.error(`\nНайдено приложение: ${analysis.detectedFrameworks.join(" + ") || analysis.providers.join(", ")}.`);
   const common = { output: process.stderr, signal };
@@ -124,12 +124,30 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
       validate: (value) => value?.trim() && value.length <= 300 && !/[\x00-\x1f\x7f]/.test(value) ? undefined : "Укажите команду запуска." }));
   }
   if (analysis.databaseHints.length && !settings.database) console.error(hint(`Найдены библиотеки внешних сервисов ${analysis.databaseHints.join(", ")}. При необходимости укажите подключения в переменных приложения.`));
+  const canReference = experience.allowSecretRefs && settings.kind !== "frontend" && !analysis.isStaticFrontend &&
+    settings.compute === "container" && settings.staticHosting !== "s3" && !settings.bot && !settings.database;
+  const secretOption = { value: "secret", label: "Cloud.ru Secret Management — указать ссылку без значения" };
+  async function bindSecret(name: string) {
+    const ref = answer(await text({ ...common, message: `${name} — ссылка на секрет в Cloud.ru. Не вводите сам ключ.`,
+      placeholder: "scsm://my-api-key", validate: value => SecretReference.safeParse(value).success ? undefined : "Введите scsm://имя-секрета без пути к папке." }));
+    (settings.secretRefs ??= {})[name] = SecretReference.parse(ref);
+  }
   for (const variable of analysis.environmentVariables ?? []) {
+    if (Object.hasOwn(settings.secretRefs ?? {}, variable.name)) {
+      if (variable.phase === "build") throw new Error("Секрет нельзя передать в публичную сборку.");
+      continue;
+    }
     if(settings.database?.mode==='managed'&&variable.name===settings.database.connectionVariable)continue;
     const target = variable.phase === "build" ? settings.buildEnv : settings.env;
     if (Object.hasOwn(target, variable.name)) continue;
     try { deploymentSettings(variable.phase === "build" ? { buildEnv: { [variable.name]: "" } } : { env: { [variable.name]: "" } }); }
     catch { console.error(hint("В исходниках найдена служебная переменная; ключи агента приложению не передаются.")); continue; }
+    if (canReference && variable.phase !== "build") {
+      const mode = answer(await select({ ...common, message: `Как передать ${variable.name}?`,
+        options: [secretOption, { value: "runtime", label: "Обычное значение — сохранится локально" }, { value: "skip", label: "Пропустить" }] }));
+      if (mode === "skip") continue;
+      if (mode === "secret") { await bindSecret(variable.name); continue; }
+    }
     const value = variable.phase === "build"
       ? answer(await text({ ...common, message: `В коде найдена ${variable.name}. Публичное значение сборки (пусто — пропустить)`, placeholder: "Значение будет видно в браузере" }))
       : answer(await password({ ...common, message: `В коде найдена ${variable.name}. Значение runtime (пусто — пропустить)` }));
@@ -150,10 +168,12 @@ export async function configureDeployment(analysis: ProjectAnalysis, defaults: D
     for (const name of names.split(",").map((name) => name.trim())) {
       const canBuild = !/SECRET|TOKEN|PASSWORD|PRIVATE|CREDENTIAL/i.test(name);
       const phase = answer(await select({ ...common, message: `${name}: когда нужна переменная?`,
-        initialValue: /^(VITE_|REACT_APP_)/.test(name) && canBuild ? "build" : "runtime",
-        options: [{ value: "runtime", label: "Runtime: передать при запуске приложения" },
+        initialValue: /^(VITE_|REACT_APP_)/.test(name) && canBuild ? "build" : canReference ? "secret" : "runtime",
+        options: [...(canReference ? [secretOption] : []), { value: "runtime", label: "Обычное значение при запуске — сохранится локально" },
           ...(canBuild ? [{ value: "build", label: "Сборка: публичное значение, может попасть в образ и браузер" }] : [])] }));
       delete settings.env[name]; delete settings.buildEnv[name];
+      if (settings.secretRefs) delete settings.secretRefs[name];
+      if (phase === "secret") { await bindSecret(name); continue; }
       if (phase === "build") settings.buildEnv[name] = answer(await text({ ...common, message: `${name}: публичное значение сборки`, placeholder: "https://api.example.com" }));
       else settings.env[name] = answer(await password({ ...common, message: `${name}: значение runtime (скрыто)` }));
     }

@@ -25,7 +25,7 @@ export function registerDeployCommands(program: Command): void {
     .option("--start-command <command>", "Команда запуска, если Railpack не определил её")
     .option("--test-command <command>", "Команда тестов проекта внутри изолированной сборки")
     .option("--app-directory <path>", "Каталог приложения внутри репозитория, по умолчанию .")
-    .option("--settings-file <path>", "JSON с port, profile, env и публичными buildEnv; не добавляйте в Git")
+    .option("--settings-file <path>", "JSON с port, profile, env, secretRefs (Container Apps) и публичными buildEnv. Храните вне Git")
     .option("--kind <type>", "Тип приложения: frontend, backend или auto")
     .option("--static-directory <path>", "Каталог статики для frontend, по умолчанию dist")
     .option("--hosting <type>", "Размещение статического frontend: s3 или container")
